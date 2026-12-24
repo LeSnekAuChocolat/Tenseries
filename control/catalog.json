@@ -1,0 +1,204 @@
+{
+  "models": [
+    {
+      "id": "muse-glimmer-1.5-30b",
+      "name": "Muse Glimmer 1.5 30B (IQ3_XXS)",
+      "path": "{models}/Muse-Glimmer-1.5-30B-GSQ-RCO/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+      "mmproj": "{models}/Muse-Glimmer-1.5-30B-GSQ-RCO/mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+      "aliases": [
+        "muse-glimmer-1.5-30b",
+        "muse-glimmer"
+      ],
+      "arch": "dense, 30B, SWA + global attention",
+      "ram_gb": 4
+    },
+    {
+      "id": "qwen4-35b-a3b",
+      "name": "Qwen4 35B-A3B (IQ3_XXS)",
+      "path": "{models}/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+      "mmproj": "{models}/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS/mmproj-Qwen4-35B-A3B-BF16.gguf",
+      "aliases": [
+        "qwen4-35b-a3b",
+        "qwen4"
+      ],
+      "arch": "MoE 35B / 3B active, hybrid linear attention",
+      "env": {
+        "PE_NGRAM": "{models}/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+      },
+      "ram_gb": 6
+    }
+  ],
+  "backends": [
+    {
+      "id": "muse_sm61",
+      "name": "Muse, single sm_61 card (int8 DP4A / int16 GEMM)",
+      "binary": "pe-muse-sm61",
+      "models": [
+        "muse-glimmer-1.5-30b"
+      ],
+      "cc": "6.1",
+      "gpu_count": 1,
+      "min_vram_mb": 10500,
+      "memory_max": "30G",
+      "params": [
+        "pool_tokens"
+      ],
+      "argv": [
+        "{model}",
+        "{port}",
+        "{pool_tokens}",
+        "{mmproj}"
+      ],
+      "defaults": {
+        "pool_tokens": 655360,
+        "slots": 4
+      },
+      "limits": {
+        "pool_tokens": [
+          16384,
+          655360
+        ]
+      },
+      "env": {
+        "PE_MMPROJ_DEV": "CUDA0"
+      },
+      "perf": "34k prompt 199 tok/s (259 with PE_ACT8); decode 24-25 tok/s for 1 agent, 52 tok/s for 4",
+      "options": [
+        {
+          "env": "PE_ACT8",
+          "label": "8-bit activations in prompt processing",
+          "type": "bool",
+          "default": "0",
+          "recommended": "0",
+          "experimental": true,
+          "description": "Uses rougher 8-bit math while reading prompts.",
+          "effect": "Boosts prefill by about 30%; decode unchanged",
+          "quality": "Very minor loss in accuracy"
+        },
+        {
+          "env": "PE_DECODE_SHARE",
+          "label": "Decode share while a prompt is processed",
+          "type": "number",
+          "default": "0.2",
+          "recommended": "0.2",
+          "experimental": false,
+          "min": 0.05,
+          "max": 0.9,
+          "description": "How the card's time is split when one agent sends a prompt while others are writing.",
+          "effect": "Moves speed between decode and prefill; no change when only one of them runs",
+          "quality": "No loss",
+          "change": "Higher: agents that are writing slow down less, new prompts take longer. Lower: the other way round. Example: 0.2 gives writing agents about 20% of the time, so a prompt runs at about 80% of full speed."
+        },
+        {
+          "env": "PE_SLOT_CTX",
+          "label": "Max tokens per agent",
+          "type": "number",
+          "default": "",
+          "recommended": "",
+          "experimental": false,
+          "description": "Longest context one agent may use.",
+          "effect": "No speed change",
+          "quality": "No loss",
+          "min": 4096,
+          "max": 655360,
+          "unit": "tokens",
+          "empty": "no limit, one agent may use the whole pool",
+          "change": "Lower: one agent cannot take the memory from the others, but longer requests are refused. Example: 150000 = about 150K tokens per agent."
+        },
+        {
+          "env": "PE_ATTN_SCRATCH_MB",
+          "label": "Attention scratch (MB)",
+          "type": "number",
+          "default": "384",
+          "recommended": "384",
+          "experimental": true,
+          "min": 64,
+          "max": 1024,
+          "description": "Working memory for reading long prompts.",
+          "effect": "Slightly faster prefill on long prompts",
+          "quality": "No loss",
+          "unit": "MB",
+          "change": "Higher: long prompts get slightly faster, but less video memory stays free. Lower: the other way round."
+        },
+        {
+          "env": "PE_KV_RAM_GB",
+          "label": "RAM for context that does not fit",
+          "type": "number",
+          "default": "8",
+          "recommended": "8",
+          "experimental": false,
+          "min": 0,
+          "max": 32,
+          "unit": "GB",
+          "description": "Context that does not fit in video memory goes to RAM, idle agents first. Only the part that does not fit is moved, and it comes back when it is used again.",
+          "effect": "No change while everything fits in video memory",
+          "quality": "No loss",
+          "change": "Higher: more old conversations stay cached instead of being read again, but less RAM is left for other programs. Lower: the other way round. 0 = off."
+        },
+        {
+          "env": "PE_LAYERS_RAM",
+          "label": "Model layers kept in RAM",
+          "type": "number",
+          "default": "",
+          "recommended": "",
+          "experimental": true,
+          "min": 0,
+          "max": 52,
+          "unit": "layers",
+          "description": "Keeps some layers of the model in RAM instead of video memory.",
+          "effect": "Every layer in RAM slows decode down; prefill suffers less",
+          "quality": "No loss",
+          "empty": "automatic, only when the model does not fit",
+          "change": "Higher: frees about 190 MB of video memory per layer for context, but every token gets slower. Lower: the other way round."
+        },
+        {
+          "env": "PE_SLOTS",
+          "label": "Agents at the same time",
+          "type": "number",
+          "default": "",
+          "recommended": "",
+          "experimental": false,
+          "min": 1,
+          "max": 4,
+          "unit": "agents",
+          "description": "How many agents can work at once. Each one needs its own video memory.",
+          "effect": "No speed change while the whole model fits in video memory",
+          "quality": "No loss",
+          "empty": "automatic: 4, fewer on small cards before any model layer moves to RAM",
+          "change": "Higher: more agents work side by side, but each needs about 100 MB of video memory. Lower: more agents wait in the queue."
+        },
+        {
+          "env": "PE_MMPROJ_CPU",
+          "label": "Image encoder on the CPU",
+          "type": "bool",
+          "default": "0",
+          "recommended": "0",
+          "experimental": false,
+          "description": "Runs the image encoder on the CPU instead of the graphics card.",
+          "effect": "Images about 10x slower; frees video memory. Text speed unchanged",
+          "quality": "No loss",
+          "recommended_below": {
+            "vram_mb": 14000,
+            "value": "1"
+          },
+          "change": "On: frees about 2.2 GB of video memory. Off on a card with less than 14 GB: not usable. In a test with a 10.5 GB limit, 15 of 52 model layers had to move to RAM and one agent wrote only 1.9 tokens per second."
+        }
+      ],
+      "param_help": {
+        "pool_tokens": "Context memory shared by all agents. Lower: frees video memory, but fewer old conversations stay cached and more prompts are read again."
+      },
+      "pool_mib_per_4096": 52
+    }
+  ],
+  "preferred": {
+    "_comment": "per compute capability: backends in order of preference (first = recommended default for this machine)",
+    "6.1": [
+      "qwen4_sm61",
+      "muse_sm61"
+    ],
+    "6.0": [
+      "muse_tp",
+      "muse_sm60"
+    ]
+  }
+}

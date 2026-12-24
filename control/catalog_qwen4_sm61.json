@@ -1,0 +1,144 @@
+{
+  "id": "qwen4_sm61",
+  "name": "Qwen4, single sm_61 card (DP4A / int16 GEMM)",
+  "binary": "pe-qwen4-sm61",
+  "models": [
+    "qwen4-35b-a3b"
+  ],
+  "cc": "6.1",
+  "gpu_count": 1,
+  "min_vram_mb": 24000,
+  "memory_max": "40G",
+  "params": [
+    "pool_tokens",
+    "slots"
+  ],
+  "argv": [
+    "{model}",
+    "{port}",
+    "{pool_tokens}",
+    "{slots}",
+    "{mmproj}"
+  ],
+  "defaults": {
+    "pool_tokens": 675840,
+    "slots": 4
+  },
+  "limits": {
+    "pool_tokens": [
+      16384,
+      675840
+    ],
+    "slots": [
+      1,
+      4
+    ]
+  },
+  "env": {},
+  "perf": "30k prompt about 1590 tok/s; writing about 90 tok/s for 1 request with a short prompt, 83 after 30k tokens, 165 for 4 requests",
+  "options": [
+    {
+      "env": "PE_SLOT_CTX",
+      "label": "Max context of one request",
+      "type": "number",
+      "default": "",
+      "recommended": "",
+      "experimental": false,
+      "description": "Longest context one agent may use.",
+      "effect": "No speed change",
+      "quality": "No loss",
+      "min": 4096,
+      "max": 675840,
+      "unit": "tokens",
+      "empty": "no limit, one agent may use the whole pool",
+      "change": "Lower: one agent cannot take the memory from the others, but longer requests are refused. Example: 150000 = about 150K tokens per agent."
+    },
+    {
+      "env": "PE_ACT8",
+      "label": "8-bit activations in prompt processing",
+      "type": "bool",
+      "default": "0",
+      "recommended": "0",
+      "experimental": true,
+      "description": "Uses rougher 8-bit math while reading prompts.",
+      "effect": "Boosts prefill by about 27%; decode unchanged",
+      "quality": "Probably a very minor loss in accuracy (not measured)"
+    },
+    {
+      "env": "PE_DECODE_SHARE",
+      "label": "Decode share while a prompt is processed",
+      "type": "number",
+      "default": "0.35",
+      "recommended": "0.35",
+      "experimental": false,
+      "min": 0.05,
+      "max": 0.9,
+      "description": "How the card's time is split when one agent sends a prompt while others are writing.",
+      "effect": "Moves speed between decode and prefill; no change when only one of them runs",
+      "quality": "No loss",
+      "change": "Higher: agents that are writing slow down less, new prompts take longer. Lower: the other way round. Example: 0.2 gives writing agents about 20% of the time, so a prompt runs at about 80% of full speed."
+    },
+    {
+      "env": "PE_SHARED_BATCH",
+      "label": "Prompt batch while others generate",
+      "type": "number",
+      "default": "2048",
+      "recommended": "2048",
+      "experimental": true,
+      "min": 256,
+      "max": 4096,
+      "description": "How much of a prompt is read in one go while other agents are writing.",
+      "effect": "Smoother decode or faster prefill, depending on the direction",
+      "quality": "No loss",
+      "unit": "tokens",
+      "change": "Lower: writing agents pause more briefly, but prompts are read more slowly. Higher: the other way round. Example: 2048 means pauses of about 1.3 seconds."
+    },
+    {
+      "env": "PE_IMAGE_MAX_TOKENS",
+      "label": "Max tokens per image",
+      "type": "number",
+      "default": "",
+      "recommended": "",
+      "experimental": false,
+      "description": "How much detail is kept from one image.",
+      "effect": "Lower values speed up images; text speed unchanged",
+      "quality": "Lower values lose fine detail, such as small text in images",
+      "min": 64,
+      "max": 2116,
+      "unit": "tokens",
+      "empty": "2116, the maximum",
+      "change": "Lower: faster images, less detail. Example: 300 takes about 0.25 s per image, 2116 about 4 s."
+    },
+    {
+      "env": "PE_MMPROJ_CPU",
+      "label": "Image encoder on the CPU",
+      "type": "bool",
+      "default": "0",
+      "recommended": "0",
+      "experimental": true,
+      "description": "Runs the image encoder on the CPU instead of the graphics card.",
+      "effect": "Images about 10x slower; frees video memory. Text speed unchanged",
+      "quality": "No loss"
+    },
+    {
+      "env": "PE_KV_RAM_GB",
+      "label": "RAM for idle agents",
+      "type": "number",
+      "default": "0",
+      "recommended": "0",
+      "experimental": true,
+      "min": 0,
+      "max": 32,
+      "unit": "GB",
+      "description": "When video memory is full, the context of idle agents goes to RAM instead of being dropped. It is brought back completely before the agent continues.",
+      "effect": "Continuing an idle conversation of 12,000 tokens took about 0.06 s longer from RAM than from video memory; reading it again takes about 8 s",
+      "quality": "No loss",
+      "change": "Higher: more idle conversations stay cached, but the n-gram file (about 20 GB) has less RAM for its cache, which can slow Qwen4 down. Lower: the other way round. 0 = off."
+    }
+  ],
+  "param_help": {
+    "pool_tokens": "Context memory shared by all agents. Lower: frees video memory, but fewer old conversations stay cached and more prompts are read again. 100,000 tokens take about 1.1 GB.",
+    "slots": "Agents served at the same time. Lower: fewer agents in parallel, the others wait in the queue."
+  },
+  "pool_mib_per_4096": 42
+}

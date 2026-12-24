@@ -1,0 +1,13 @@
+/bin/
+/lib/
+/obj/
+/dist/
+/.toolchain/
+__pycache__/
+*.pyc
+*.o
+*.log
+*.gguf
+*.part
+api_key
+.env

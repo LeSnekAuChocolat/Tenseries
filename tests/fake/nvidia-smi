@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""Stand-in for the NVIDIA driver program. FAKE_GPUS: "name|cc|total MB|used MB;..." (default: one P6000)"""
+import os, sys
+cards = [c.split("|") for c in os.environ.get("FAKE_GPUS", "Quadro P6000|6.1|24576|10").split(";") if c]
+drv = os.environ.get("FAKE_DRIVER", "580.100")
+if "-L" in sys.argv:
+    for i, c in enumerate(cards): print(f"GPU {i}: {c[0]}")
+    sys.exit(0 if cards else 9)
+q = next(a for a in sys.argv if a.startswith("--query-gpu=")).split("=", 1)[1].split(",")
+for i, (name, cc, total, used) in enumerate(cards):
+    v = {"index": i, "name": name, "compute_cap": cc, "memory.total": total, "memory.used": used, "driver_version": drv, "utilization.gpu": 0,
+         "temperature.gpu": 40, "power.draw": 20.5, "power.limit": 250, "pci.bus_id": f"0000:0{i}:00.0"}
+    print(", ".join(str(v[k]) for k in q))

@@ -1,0 +1,143 @@
+{
+  "id": "muse_sm60",
+  "name": "Muse, one sm_60 card (fp16 GEMM)",
+  "binary": "pe-muse-sm60",
+  "models": [
+    "muse-glimmer-1.5-30b"
+  ],
+  "cc": "6.0",
+  "gpu_count": 1,
+  "min_vram_mb": 12000,
+  "memory_max": "36G",
+  "params": [
+    "pool_tokens"
+  ],
+  "argv": [
+    "{model}",
+    "{port}",
+    "{pool_tokens}",
+    "{mmproj}"
+  ],
+  "defaults": {
+    "pool_tokens": 262144,
+    "slots": 4
+  },
+  "limits": {
+    "pool_tokens": [
+      16384,
+      1048576
+    ]
+  },
+  "env": {
+    "PE_MMPROJ_DEV": "CUDA0"
+  },
+  "perf": "P100 16 GB: 8k prompt 222 tok/s; writing 27-32 tok/s for 1 request",
+  "options": [
+    {
+      "env": "PE_ATTN_FP16",
+      "label": "fp16 attention",
+      "type": "bool",
+      "default": "0",
+      "recommended": "0",
+      "experimental": true,
+      "description": "Uses faster, rougher 16-bit math in the attention step.",
+      "effect": "With very long contexts: boosts decode by about 10-17% and prefill by about 4%. Little gain on short ones",
+      "quality": "Very minor loss in accuracy"
+    },
+    {
+      "env": "PF_KC",
+      "label": "16-bit math block size (prefill)",
+      "type": "choice",
+      "default": "512",
+      "recommended": "512",
+      "experimental": true,
+      "choices": [
+        "512",
+        "1024"
+      ],
+      "description": "How much is added up in fast 16-bit math before switching to exact 32-bit.",
+      "effect": "1024 boosts prefill by about 1-3% on long prompts, but is about 10% slower on very short ones",
+      "quality": "1024: very minor loss in accuracy"
+    },
+    {
+      "env": "PE_DECODE_SHARE",
+      "label": "Decode share while a prompt is processed",
+      "type": "number",
+      "default": "0.2",
+      "recommended": "0.2",
+      "experimental": false,
+      "min": 0.05,
+      "max": 0.9,
+      "description": "How the card's time is split when one agent sends a prompt while others are writing.",
+      "effect": "Moves speed between decode and prefill; no change when only one of them runs",
+      "quality": "No loss",
+      "change": "Higher: agents that are writing slow down less, new prompts take longer. Lower: the other way round. Example: 0.2 gives writing agents about 20% of the time, so a prompt runs at about 80% of full speed."
+    },
+    {
+      "env": "PE_SLOT_CTX",
+      "label": "Max tokens per agent",
+      "type": "number",
+      "default": "",
+      "recommended": "",
+      "experimental": false,
+      "description": "Longest context one agent may use.",
+      "effect": "No speed change",
+      "quality": "No loss",
+      "min": 4096,
+      "max": 1048576,
+      "unit": "tokens",
+      "empty": "no limit, one agent may use the whole pool",
+      "change": "Lower: one agent cannot take the memory from the others, but longer requests are refused. Example: 150000 = about 150K tokens per agent."
+    },
+    {
+      "env": "PE_MMPROJ_CPU",
+      "label": "Image encoder on the CPU",
+      "type": "bool",
+      "default": "0",
+      "recommended": "0",
+      "experimental": true,
+      "description": "Runs the image encoder on the CPU instead of the graphics card.",
+      "effect": "Images about 10x slower; frees video memory. Text speed unchanged",
+      "quality": "No loss",
+      "recommended_below": {
+        "vram_mb": 14000,
+        "value": "1"
+      }
+    },
+    {
+      "env": "PE_KV_RAM_GB",
+      "label": "RAM for context that does not fit",
+      "type": "number",
+      "default": "8",
+      "recommended": "8",
+      "experimental": false,
+      "min": 0,
+      "max": 32,
+      "unit": "GB",
+      "description": "Context that does not fit in video memory goes to RAM, idle agents first. Only the part that does not fit is moved, and it comes back when it is used again.",
+      "effect": "No change while everything fits in video memory",
+      "quality": "No loss",
+      "change": "Higher: more old conversations stay cached instead of being read again, but less RAM is left for other programs. Lower: the other way round. 0 = off."
+    },
+    {
+      "env": "PE_LAYERS_RAM",
+      "label": "Model layers kept in RAM",
+      "type": "number",
+      "default": "",
+      "recommended": "",
+      "experimental": true,
+      "min": 0,
+      "max": 52,
+      "unit": "layers",
+      "description": "Keeps some layers of the model in RAM instead of video memory.",
+      "effect": "Every layer in RAM slows decode down; prefill suffers less",
+      "quality": "No loss",
+      "empty": "automatic, only when the model does not fit",
+      "change": "Higher: frees about 190 MB of video memory per layer for context, but every token gets slower. Lower: the other way round."
+    }
+  ],
+  "param_help": {
+    "pool_tokens": "Context memory shared by all agents. What does not fit in video memory goes to RAM. Lower: fewer old conversations stay cached and more prompts are read again."
+  },
+  "pool_mib_per_4096": 52
+}

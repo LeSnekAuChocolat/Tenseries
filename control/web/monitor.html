@@ -1,0 +1,350 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MPL-2.0 -->
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tenseries monitor</title>
+<link rel="icon" href="/web/favicon.svg" type="image/svg+xml">
+<style>
+/* Theme variables: dark is the default, light via <html data-theme="light">. */
+:root{
+  --pe-font:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
+  --pe-mono:ui-monospace,"SF Mono","Cascadia Code",Consolas,"Liberation Mono",monospace;
+  --pe-radius:12px;--pe-radius-sm:8px;
+}
+[data-theme="dark"]{
+  --pe-bg:#0f1216;--pe-panel:#171b21;--pe-raised:#1f252d;--pe-border:#2b323c;--pe-border-soft:#232930;
+  --pe-text:#e9edf2;--pe-text-dim:#929cab;
+  --pe-accent:#6c9cff;--pe-accent-fg:#0b1730;--pe-accent-soft:rgba(108,156,255,.14);--pe-accent-text:#9bbcff;
+  --pe-ok:#3fcf8e;--pe-ok-soft:rgba(63,207,142,.13);--pe-ok-text:#6fe0aa;
+  --pe-amber:#f0b03c;--pe-amber-soft:rgba(240,176,60,.14);--pe-amber-text:#f6c76c;
+  --pe-bad:#ff6474;--pe-bad-soft:rgba(255,100,116,.13);--pe-bad-text:#ff95a0;
+  --pe-focus:#a5b8ff;--pe-shadow:0 18px 50px rgba(0,0,0,.55);
+  color-scheme:dark;
+}
+[data-theme="light"]{
+  --pe-bg:#f5f7fa;--pe-panel:#ffffff;--pe-raised:#f0f3f7;--pe-border:#d9e0e8;--pe-border-soft:#e9edf2;
+  --pe-text:#1c2129;--pe-text-dim:#5d6878;
+  --pe-accent:#2f63d8;--pe-accent-fg:#ffffff;--pe-accent-soft:#e8effd;--pe-accent-text:#2552b8;
+  --pe-ok:#14935b;--pe-ok-soft:#e3f6ec;--pe-ok-text:#0d7648;
+  --pe-amber:#c27c00;--pe-amber-soft:#fdf2dc;--pe-amber-text:#875600;
+  --pe-bad:#d92f43;--pe-bad-soft:#fde9eb;--pe-bad-text:#b01d30;
+  --pe-focus:#2f63d8;--pe-shadow:0 18px 50px rgba(20,30,50,.18);
+  color-scheme:light;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--pe-bg);color:var(--pe-text);font:15px/1.5 var(--pe-font)}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer;background:var(--pe-raised);border:1px solid var(--pe-border);border-radius:9px;padding:7px 12px}
+button:hover:not(:disabled){border-color:var(--pe-accent)}
+button:disabled{opacity:.45;cursor:default}
+button.primary{background:var(--pe-accent);color:var(--pe-accent-fg);border-color:transparent}
+button.danger{color:var(--pe-bad-text)}
+button.link{background:none;border:0;padding:0;color:var(--pe-accent-text);text-decoration:underline;font-size:13px}
+button:focus-visible,input:focus-visible,select:focus-visible,summary:focus-visible,[tabindex]:focus-visible{outline:2px solid var(--pe-focus);outline-offset:2px}
+input,select{border:1px solid var(--pe-border);background:var(--pe-bg);padding:6px 9px;border-radius:8px;min-width:0}
+input[type=checkbox]{width:17px;height:17px;accent-color:var(--pe-accent);vertical-align:middle;margin:0}
+[hidden]{display:none!important}
+.visually-hidden{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+
+header{height:64px;padding:0 28px;display:flex;align-items:center;justify-content:space-between;gap:12px;border-bottom:1px solid var(--pe-border);background:var(--pe-panel)}
+.brand{font-size:21px;font-weight:700;letter-spacing:-.4px;display:flex;align-items:center;gap:10px}
+.brand img{width:26px;height:26px}
+.brand small{font-size:13px;font-weight:400;color:var(--pe-text-dim)}
+.controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+main{max-width:1560px;margin:auto;padding:26px 28px 40px}
+h1{margin:0;font-size:27px;letter-spacing:-.6px}
+h2{font-size:17px;margin:0}
+h3{font-size:15px;margin:0}
+.sub,.dim{color:var(--pe-text-dim)}
+.sub{margin:4px 0 0}
+.small{font-size:12px;color:var(--pe-text-dim)}
+.mono{font-family:var(--pe-mono)}
+.notice{margin-top:14px;padding:10px 14px;border-radius:9px;background:var(--pe-bad-soft);color:var(--pe-bad-text);overflow-wrap:anywhere}
+.notice.ok{background:var(--pe-ok-soft);color:var(--pe-ok-text)}
+
+/* gate */
+#gate{margin-top:22px;max-width:620px}
+#auth{padding:18px;display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+#auth label{font-weight:600}
+#auth input{flex:1;min-width:200px}
+#gate p{margin:12px 2px 0}
+
+/* panels and cards */
+.panel{border:1px solid var(--pe-border);border-radius:14px;background:var(--pe-panel);overflow:hidden}
+.panel-bar{padding:14px 20px;border-bottom:1px solid var(--pe-border);display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.panel-body{padding:16px 20px}
+section{margin-top:22px}
+.cards{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:14px;margin:22px 0 0}
+.card{padding:16px 18px;border:1px solid var(--pe-border);border-radius:var(--pe-radius);background:var(--pe-panel);min-width:0}
+.label{font-size:12px;color:var(--pe-text-dim);text-transform:uppercase;letter-spacing:.7px}
+.value{font-size:26px;font-weight:500;line-height:1.35;margin-top:3px;overflow-wrap:anywhere}
+
+.tag{display:inline-block;font-size:11px;line-height:1.5;border-radius:5px;padding:1px 7px;background:var(--pe-raised);color:var(--pe-text-dim);white-space:nowrap}
+.tag.ok,.tag.ready,.tag.completed,.tag.good{color:var(--pe-ok-text);background:var(--pe-ok-soft)}
+.tag.error,.tag.bad,.tag.disconnected{color:var(--pe-bad-text);background:var(--pe-bad-soft)}
+.tag.starting,.tag.stopping,.tag.generating,.tag.queued,.tag.warn,.tag.exp{color:var(--pe-amber-text);background:var(--pe-amber-soft)}
+.tag.info{color:var(--pe-accent-text);background:var(--pe-accent-soft)}
+.tags{display:flex;flex-wrap:wrap;gap:5px}
+
+/* GPUs */
+.gpu-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
+.gpu{padding:15px 17px;border:1px solid var(--pe-border);border-radius:var(--pe-radius);background:var(--pe-panel)}
+.gpu-head{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.gpu-name{font-weight:600;overflow-wrap:anywhere}
+.bar{height:8px;border-radius:5px;background:var(--pe-raised);overflow:hidden;margin:8px 0 4px}
+.bar>div{height:100%;background:var(--pe-accent);border-radius:5px}
+.bar.hot>div{background:var(--pe-amber)}
+.kv{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:10px}
+.kv div{background:var(--pe-bg);border-radius:7px;padding:6px 8px;min-width:0}
+.kv span{display:block;font-size:11px;color:var(--pe-text-dim)}
+.kv b{font-weight:500;font-size:14px;overflow-wrap:anywhere}
+
+/* live speed and prompts */
+.live{padding:16px 20px;border-bottom:1px solid var(--pe-border-soft)}
+.live:last-child{border-bottom:0}
+.live-top{display:flex;gap:10px 36px;flex-wrap:wrap;align-items:flex-end;justify-content:space-between}
+.speeds{display:flex;gap:36px;flex-wrap:wrap}
+.speed b{display:block;font-size:26px;font-weight:500;line-height:1.3}
+.speed b small{font-size:13px;color:var(--pe-text-dim);font-weight:400}
+.speed.idle b{color:var(--pe-text-dim)}
+.job{margin-top:12px;padding:10px 12px;border-radius:9px;background:var(--pe-bg)}
+.job .row{flex-wrap:wrap;gap:4px 12px}
+.job .bar{display:flex}
+.job .bar>div{border-radius:0}
+.job .bar>.cached{background:var(--pe-ok)}
+
+/* deployments */
+.dep{padding:16px 20px;border-bottom:1px solid var(--pe-border-soft)}
+.dep:last-child{border-bottom:0}
+.dep-head{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:flex-start}
+.dep-title{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.dep-title strong{font-family:var(--pe-mono);font-size:14px}
+.dep-facts{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;margin:12px 0 8px}
+.dep-facts div{background:var(--pe-bg);border-radius:7px;padding:7px 9px;min-width:0}
+.dep-facts span{display:block;font-size:11px;color:var(--pe-text-dim)}
+.mem{margin:10px 0;display:grid;gap:6px}
+.mem-slot{display:grid;grid-template-columns:170px minmax(80px,1fr) minmax(190px,auto);gap:10px;align-items:center;font-size:12px;color:var(--pe-text-dim)}
+.mem-bar{display:flex;height:8px;border-radius:4px;overflow:hidden;background:var(--pe-border-soft)}
+.mem-bar .v{background:#3fa672}.mem-bar .r{background:#d99a2b}
+.dep-facts b{font-weight:500;font-size:14px;overflow-wrap:anywhere}
+.dep-error{margin:8px 0;padding:8px 11px;border-radius:8px;background:var(--pe-bad-soft);color:var(--pe-bad-text);font-size:13px;overflow-wrap:anywhere;white-space:pre-wrap}
+details summary{cursor:pointer;font-size:13px;color:var(--pe-text-dim);margin-top:8px}
+details pre{max-height:260px;min-height:0}
+.empty{padding:50px 24px;text-align:center;color:var(--pe-text-dim)}
+.empty strong{display:block;color:var(--pe-text);font-size:17px;margin-bottom:6px}
+
+/* settings editor */
+.editor-dep{border:1px solid var(--pe-border);border-radius:var(--pe-radius);background:var(--pe-bg);padding:16px;margin-bottom:14px}
+.editor-dep.disabled-dep{opacity:.78}
+.ed-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.ed-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:12px}
+.field{display:flex;flex-direction:column;gap:4px;min-width:0}
+.field>label,.field>.flabel{font-size:12px;color:var(--pe-text-dim);font-weight:600}
+.switch{display:inline-flex;gap:8px;align-items:center;cursor:pointer}
+fieldset{border:1px solid var(--pe-border);border-radius:10px;margin:14px 0 0;padding:10px 14px 12px;min-width:0}
+legend{font-size:12px;color:var(--pe-text-dim);font-weight:600;padding:0 6px}
+.gpu-pick{display:flex;flex-direction:column;gap:6px}
+.gpu-pick label{display:flex;gap:9px;align-items:flex-start}
+.gpu-pick .why{font-size:12px;color:var(--pe-amber-text)}
+.warn-list{margin:10px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:5px}
+.warn-list li{font-size:13px;padding:6px 10px;border-radius:7px;background:var(--pe-amber-soft);color:var(--pe-amber-text)}
+.warn-list li.bad{background:var(--pe-bad-soft);color:var(--pe-bad-text)}
+.opts{display:flex;flex-direction:column;gap:10px}
+.opt{border:1px solid var(--pe-border-soft);background:var(--pe-panel);border-radius:10px;padding:11px 13px;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 16px;align-items:start}
+.opt.is-exp{border-color:var(--pe-amber);border-style:dashed}
+.opt-head{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.opt-head label{font-weight:600}
+.opt-env{font:11px var(--pe-mono);color:var(--pe-text-dim)}
+.opt-desc{grid-column:1 / -1;font-size:13px;color:var(--pe-text-dim)}
+.opt-desc p{margin:2px 0}
+.opt-desc b{color:var(--pe-text);font-weight:600}
+.opt-ctl{display:flex;gap:8px;align-items:center;justify-content:flex-end}
+.opt-ctl input[type=number]{width:120px}
+.rec-list{display:flex;flex-direction:column;gap:10px}
+.rec{border:1px solid var(--pe-border);border-radius:10px;padding:12px 14px;display:flex;justify-content:space-between;gap:14px;align-items:flex-start;flex-wrap:wrap;background:var(--pe-bg)}
+.rec>div{min-width:0;flex:1}
+.rec p{margin:4px 0 0;font-size:13px}
+.save-bar{display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:14px 20px;border-top:1px solid var(--pe-border);background:var(--pe-panel);position:sticky;bottom:0}
+.dirty-flag{font-size:13px;color:var(--pe-amber-text)}
+.restart-list{margin:10px 0 0;padding:0;list-style:none;display:flex;flex-direction:column;gap:6px}
+.restart-list li{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.result-errors{margin:8px 0 0;padding-left:20px;color:var(--pe-bad-text)}
+
+/* requests */
+.filters{display:flex;gap:8px;flex-wrap:wrap}
+#search{width:200px}
+.workspace{display:grid;grid-template-columns:minmax(320px,38%) minmax(0,1fr);min-height:460px}
+.requests{border-right:1px solid var(--pe-border);max-height:640px;overflow:auto}
+.request{display:block;width:100%;border:0;border-bottom:1px solid var(--pe-border-soft);border-radius:0;padding:14px 20px;text-align:left;background:transparent}
+.request:hover{background:var(--pe-raised)}
+.request.selected{background:var(--pe-accent-soft);box-shadow:inset 3px 0 var(--pe-accent)}
+.row{display:flex;justify-content:space-between;gap:12px;align-items:center}
+.endpoint{font:12px var(--pe-mono);margin:7px 0 4px;overflow-wrap:anywhere}
+.detail{min-width:0;padding:20px}
+.detail-title{font:13px var(--pe-mono);overflow-wrap:anywhere}
+.facts{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:9px;margin:16px 0}
+.fact{background:var(--pe-bg);border-radius:8px;padding:8px 10px;min-width:0}
+.fact span{font-size:11px;color:var(--pe-text-dim);display:block}
+.fact b{font-weight:500;font-size:15px;overflow-wrap:anywhere}
+.tabs{display:flex;align-items:center;gap:5px;border-bottom:1px solid var(--pe-border);padding-bottom:9px;flex-wrap:wrap}
+.tabs [role=tab]{padding:6px 10px;border-color:transparent;background:transparent;font-size:13px}
+.tabs [role=tab][aria-selected=true]{background:var(--pe-raised);color:var(--pe-accent-text)}
+#copy{margin-left:auto;font-size:13px}
+pre{margin:12px 0 0;padding:14px;background:var(--pe-bg);border:1px solid var(--pe-border-soft);border-radius:9px;font:12px/1.6 var(--pe-mono);white-space:pre-wrap;overflow-wrap:anywhere;max-height:420px;overflow:auto;min-height:170px}
+.detail-error{margin:12px 0;padding:10px 12px;border-radius:8px;background:var(--pe-bad-soft);color:var(--pe-bad-text);font-size:12px;overflow-wrap:anywhere;white-space:pre-wrap}
+footer{margin-top:14px;font-size:12px;color:var(--pe-text-dim);display:flex;justify-content:space-between;gap:20px}
+
+/* confirm dialog */
+dialog{border:1px solid var(--pe-border);border-radius:14px;background:var(--pe-panel);color:var(--pe-text);padding:22px;max-width:440px;width:calc(100% - 32px);box-shadow:var(--pe-shadow)}
+dialog::backdrop{background:rgba(0,0,0,.5)}
+dialog h2{margin-bottom:8px}
+dialog p{margin:0 0 6px;color:var(--pe-text-dim)}
+.dialog-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+
+@media(max-width:1100px){.cards{grid-template-columns:repeat(3,minmax(0,1fr))}.dep-facts{grid-template-columns:repeat(3,minmax(0,1fr))}.facts{grid-template-columns:repeat(3,minmax(0,1fr))}}
+@media(max-width:900px){.workspace{grid-template-columns:1fr}.requests{border-right:0;border-bottom:1px solid var(--pe-border);max-height:280px}.brand small{display:none}.opt{grid-template-columns:1fr}.opt-ctl{justify-content:flex-start}}
+@media(max-width:600px){.mem-slot{grid-template-columns:1fr;gap:3px}main{padding:18px 12px 30px}header{padding:0 12px;height:58px}.brand{font-size:18px}.cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.card{padding:11px 12px}.value{font-size:21px}.dep{padding:14px}.dep-facts,.facts{grid-template-columns:repeat(2,minmax(0,1fr))}.panel-bar{align-items:flex-start;flex-direction:column}.panel-body{padding:14px}#search{width:100%}.filters{width:100%}.kv{grid-template-columns:repeat(3,minmax(0,1fr))}footer{flex-direction:column;gap:4px}h1{font-size:23px}}
+</style>
+<script defer src="/web/monitor.js"></script>
+</head>
+<body>
+<header>
+  <div class="brand"><img src="/web/favicon.svg" alt="">Tenseries <small>Local inference on Pascal cards</small></div>
+  <div class="controls">
+    <button id="key" type="button" aria-controls="gate">API key</button>
+    <button id="theme" type="button" aria-label="Switch between light and dark theme">Light / dark</button>
+  </div>
+</header>
+<main>
+  <div>
+    <h1>Engine Monitor</h1>
+    <p class="sub">Cards, deployments, settings and every request, in one place.</p>
+  </div>
+  <div id="error" class="notice" role="status" aria-live="polite" hidden></div>
+
+  <div id="gate">
+    <form id="auth" class="panel">
+      <label for="api-key">API key</label>
+      <input id="api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Enter the engine's API key" required>
+      <button class="primary" type="submit">Connect</button>
+    </form>
+    <p class="small">This page needs the engine's API key (<span class="mono">PE_API_KEY</span>). It is kept in this browser tab only and is sent with each request. Status, settings and request data appear after connecting.</p>
+  </div>
+
+  <div id="app" hidden>
+    <div class="cards" aria-label="Summary">
+      <div class="card"><div class="label">Deployments ready</div><div id="c-ready" class="value">—</div><div id="c-ready-sub" class="small">—</div></div>
+      <div class="card"><div class="label">Requests in flight</div><div id="c-flight" class="value">—</div><div id="c-flight-sub" class="small">—</div></div>
+      <div class="card"><div class="label">Last wall-clock</div><div id="c-wall" class="value">—</div><div class="small">Includes queue wait</div></div>
+      <div class="card"><div class="label">Average decode speed</div><div id="c-speed" class="value">—</div><div class="small">Token-weighted · tokens / second</div></div>
+      <div class="card"><div class="label">Host RAM available</div><div id="c-ram" class="value">—</div><div id="c-ram-sub" class="small">—</div></div>
+    </div>
+
+    <section class="panel" aria-labelledby="live-h">
+      <div class="panel-bar"><h2 id="live-h">Live speed and prompts</h2><span class="small">Speeds cover the last 10 seconds of work, all agents together</span></div>
+      <div id="live"></div>
+    </section>
+
+    <section aria-labelledby="gpus-h">
+      <div class="row" style="margin-bottom:12px"><h2 id="gpus-h">GPUs</h2><span id="version" class="small"></span></div>
+      <div id="gpus" class="gpu-grid"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="deps-h">
+      <div class="panel-bar"><h2 id="deps-h">Deployments</h2><span class="small">Start, stop or restart a backend. Changing options needs a restart.</span></div>
+      <div id="deployments"></div>
+    </section>
+
+    <section class="panel" aria-labelledby="settings-h">
+      <div class="panel-bar">
+        <h2 id="settings-h">Settings</h2>
+        <div class="controls">
+          <span id="dirty" class="dirty-flag" hidden>Unsaved changes</span>
+          <button id="settings-load" type="button" class="primary">Open settings editor</button>
+          <button id="settings-reload" type="button" hidden>Reload from server</button>
+        </div>
+      </div>
+      <div id="settings-closed" class="panel-body small">Choose which model and backend runs on which card, and tune backend options. The editor loads on demand so it never changes under you while you edit.</div>
+      <div id="settings" hidden>
+        <div class="panel-body">
+          <h3>Recommendations for the detected cards</h3>
+          <p class="small" style="margin:4px 0 10px">“Apply this” fills the editor below. Nothing is saved until you press Save.</p>
+          <div id="recs" class="rec-list"></div>
+        </div>
+        <div class="panel-body" style="border-top:1px solid var(--pe-border)">
+          <div class="row" style="margin-bottom:12px;flex-wrap:wrap"><h3>Deployments</h3><button id="add-dep" type="button">Add deployment</button></div>
+          <div id="editor"></div>
+          <ul id="global-warn" class="warn-list" aria-live="polite"></ul>
+          <div id="save-result" role="status" aria-live="polite"></div>
+        </div>
+        <div class="save-bar">
+          <button id="save" type="button" class="primary">Save</button>
+          <button id="discard" type="button">Discard changes</button>
+          <span id="save-state" class="small"></span>
+        </div>
+      </div>
+    </section>
+
+    <section class="panel" aria-labelledby="req-h">
+      <div class="panel-bar">
+        <h2 id="req-h">Requests</h2>
+        <div class="filters">
+          <input id="search" type="search" aria-label="Filter requests" placeholder="Search ID, endpoint, model">
+          <select id="filter" aria-label="Request status">
+            <option value="all">All statuses</option><option value="active">Active</option>
+            <option value="completed">Completed</option><option value="error">Errors</option><option value="disconnected">Disconnected</option>
+          </select>
+        </div>
+      </div>
+      <div class="workspace">
+        <div id="requests" class="requests" aria-label="Request list"></div>
+        <div class="detail">
+          <div id="no-selection" class="empty"><strong>Inspect a request</strong>Select a request to see its input, output and timings.</div>
+          <div id="selection" hidden>
+            <div class="row"><div id="detail-title" class="detail-title"></div><span id="detail-status" class="tag"></span></div>
+            <div id="detail-time" class="small"></div>
+            <div class="facts">
+              <div class="fact"><span>Wall-clock</span><b id="d-wall">—</b></div>
+              <div class="fact"><span>Queue wait</span><b id="d-queue">—</b></div>
+              <div class="fact"><span>First token</span><b id="d-first">—</b></div>
+              <div class="fact"><span>Prompt tokens</span><b id="d-prompt">—</b></div>
+              <div class="fact"><span>Output tokens</span><b id="d-output">—</b></div>
+              <div class="fact"><span>Decode speed</span><b id="d-decode">—</b></div>
+              <div class="fact"><span>Prefill speed</span><b id="d-prefill">—</b></div>
+              <div class="fact"><span>Deployment</span><b id="d-dep">—</b></div>
+              <div class="fact"><span>Model</span><b id="d-model">—</b></div>
+              <div class="fact"><span>Response format</span><b id="d-format">—</b></div>
+            </div>
+            <div id="detail-error" class="detail-error" hidden></div>
+            <div class="tabs" role="tablist" aria-label="Request content">
+              <button type="button" role="tab" id="tab-input" data-pane="input" aria-selected="true" aria-controls="content">Input</button>
+              <button type="button" role="tab" id="tab-output" data-pane="output" aria-selected="false" aria-controls="content" tabindex="-1">Output</button>
+              <button type="button" role="tab" id="tab-reasoning" data-pane="reasoning" aria-selected="false" aria-controls="content" tabindex="-1">Reasoning</button>
+              <button type="button" role="tab" id="tab-response" data-pane="response" aria-selected="false" aria-controls="content" tabindex="-1">API response</button>
+              <button type="button" id="copy">Copy</button>
+            </div>
+            <div id="content-note" class="small" style="margin-top:9px"></div>
+            <pre id="content" role="tabpanel" aria-labelledby="tab-input" tabindex="0"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+    <footer><span>Last 100 requests are kept in memory until the engine restarts. Inputs and outputs stay on this machine.</span><span id="updated">Connecting…</span></footer>
+  </div>
+</main>
+
+<dialog id="confirm" aria-labelledby="confirm-title" aria-describedby="confirm-text">
+  <form method="dialog">
+    <h2 id="confirm-title">Confirm</h2>
+    <p id="confirm-text"></p>
+    <p id="confirm-extra" class="small"></p>
+    <div class="dialog-actions">
+      <button value="cancel" type="submit">Cancel</button>
+      <button value="ok" type="submit" class="primary" id="confirm-ok">Confirm</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>

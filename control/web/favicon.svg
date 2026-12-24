@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <!-- a card outline with a "P" tick, bold enough for 16 px. -->
+  <rect x="2.5" y="6.5" width="27" height="19" rx="4" fill="none" stroke="#5b8def" stroke-width="3"/>
+  <path d="M11 21V11h5.2a3.3 3.3 0 0 1 0 6.6H11" fill="none" stroke="#5b8def" stroke-width="3"
+        stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="23" cy="16" r="2.2" fill="#e0a526"/>
+</svg>
+<!-- SPDX-License-Identifier: MPL-2.0 -->

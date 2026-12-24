@@ -1,0 +1,832 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MPL-2.0
+"""tenseries - run language models on Pascal graphics cards. `tenseries help` lists the commands.
+Needs only Python 3.8+ and the NVIDIA driver. Nothing here needs root."""
+import argparse
+import glob
+import hashlib
+import json
+import os
+import platform
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+
+ROOT = os.path.dirname(os.path.realpath(__file__))
+HOME = os.path.expanduser("~")
+CONF = os.environ.get("PE_CONF_DIR") or os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "tenseries")
+DATA = os.environ.get("TENSERIES_HOME") or os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local/share"), "tenseries")
+BINDIR = os.environ.get("TENSERIES_BIN") or os.path.join(HOME, ".local/bin")
+SETTINGS, KEYFILE = os.path.join(CONF, "settings.json"), os.path.join(CONF, "api_key")
+CONFIG, MODEL_FILES = os.path.join(CONF, "config.json"), os.path.join(CONF, "model_files.json")
+PIDFILE, LOGFILE = os.path.join(CONF, "tenseries.pid"), os.path.join(CONF, "logs", "tenseries.log")
+if os.path.realpath(os.path.join(DATA, "current")) == ROOT:
+    ROOT = os.path.join(DATA, "current")            # stays valid after an update (used in the service file)
+UNIT = "tenseries.service"
+UNITFILE = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"), "systemd/user", UNIT)
+REPO = os.environ.get("TENSERIES_REPO", "LeSnekAuChocolat/Tenseries")
+MIN_DRIVER, LAST_PASCAL_DRIVER = 525, 580
+RAM_RESERVE_GB = 6
+DEFAULTS = {"host": "127.0.0.1", "port": 18100, "models_dir": os.path.join(DATA, "models")}
+
+
+# ------------------------------------------------------------------ small helpers
+def say(*a):
+    print(*a, flush=True)
+
+
+def fail(msg):
+    say("\nStopped: " + msg)
+    sys.exit(1)
+
+
+def read_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, obj):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + ".tmp", "w") as f:
+        json.dump(obj, f, indent=2)
+    os.replace(path + ".tmp", path)
+
+
+def settings():
+    s = dict(DEFAULTS)
+    s.update(read_json(SETTINGS, {}))
+    return s
+
+
+ASSUME_YES = False
+
+
+def ask(question, default=""):
+    if ASSUME_YES:
+        return default
+    try:
+        with open("/dev/tty") as tty:               # works when the installer was piped into sh
+            sys.stdout.write(question + " ")
+            sys.stdout.flush()
+            a = tty.readline()
+            if not a:
+                raise OSError
+            return a.strip() or default
+    except OSError:
+        fail("this step needs an answer, but there is no terminal. Run `tenseries setup` in a terminal, or add --yes.")
+
+
+def yes(question, default):
+    while True:
+        a = ask(f"{question} [{'Y/n' if default else 'y/N'}]", "y" if default else "n").lower()
+        if a in ("y", "yes"):
+            return True
+        if a in ("n", "no"):
+            return False
+
+
+def gb(n):
+    return f"{n / 1e9:.1f} GB"
+
+
+def run(*cmd, timeout=30):
+    try:
+        return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+# ------------------------------------------------------------------ this computer
+def gpus():
+    """-> (cards, driver version string or None, problem or None)"""
+    r = run("nvidia-smi", "--query-gpu=index,name,compute_cap,memory.total,memory.used,driver_version", "--format=csv,noheader,nounits")
+    if r is None:
+        return [], None, "The NVIDIA driver is not installed (the program nvidia-smi was not found)."
+    if r.returncode:
+        return [], None, "The NVIDIA driver does not answer: " + (r.stdout + r.stderr).strip()[:300]
+    out, drv = [], None
+    for line in r.stdout.strip().splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) == 6 and p[0].isdigit():
+            num = [float(x) if x.replace(".", "", 1).isdigit() else 0.0 for x in p[3:5]]
+            out.append({"index": int(p[0]), "name": p[1], "cc": p[2], "total": num[0], "used": num[1]})
+            drv = p[5]
+    return out, drv, None if out else "The driver found no NVIDIA card."
+
+
+def ram_gb():
+    v = {}
+    with open("/proc/meminfo") as f:
+        for line in f:
+            k, rest = line.split(":", 1)
+            v[k] = int(rest.split()[0]) / 1048576
+    return v["MemTotal"], v["MemAvailable"]
+
+
+def catalog():
+    d = os.path.join(ROOT, "control")
+    cat = read_json(os.path.join(d, "catalog.json"), None)
+    if cat is None:
+        fail(f"the installation in {ROOT} is incomplete. Please install again.")
+    have = {b["id"]: b for b in cat["backends"]}
+    for f in sorted(glob.glob(os.path.join(d, "catalog_*.json"))):
+        b = read_json(f, {})
+        if "binary" in b:
+            have[b["id"]] = b
+    cat["backends"] = list(have.values())
+    cat["downloads"] = read_json(os.path.join(d, "downloads.json"), {"models": {}})["models"]
+    return cat
+
+
+def groups(cat, cards):
+    """Card groups that can run something, each with its (backend, model) choices, best first."""
+    pref = cat.get("preferred", {})
+    out = []
+
+    def choices(cc, n, mem):
+        order = pref.get(cc, [])
+        bs = [b for b in cat["backends"] if b["cc"] == cc and b["gpu_count"] == n and mem >= b.get("min_vram_mb", 0)]
+        bs.sort(key=lambda b: order.index(b["id"]) if b["id"] in order else 99)
+        return [(b, m) for b in bs for m in cat["models"] if m["id"] in b["models"]]
+    single = [c for c in cards if c["cc"] == "6.1"]
+    for c in single:
+        ch = choices("6.1", 1, c["total"])
+        if ch:
+            out.append(([c], ch))
+    big = [c for c in cards if c["cc"] == "6.0" and choices("6.0", 2, c["total"])]
+    paired = big[:len(big) // 2 * 2]
+    for a, b in zip(paired[::2], paired[1::2]):
+        out.append(([a, b], choices("6.0", 2, min(a["total"], b["total"]))))
+    for c in cards:                                    # a P100-class card without a partner
+        if c["cc"] == "6.0" and c not in paired and choices("6.0", 1, c["total"]):
+            out.append(([c], choices("6.0", 1, c["total"])))
+    return out
+
+
+def verdict(c, used, cat):
+    """What the check prints for one card."""
+    if c["index"] in used:
+        full = max(b["min_vram_mb"] for b in cat["backends"] if b["cc"] == c["cc"])
+        if c["cc"] == "6.1" and 22000 <= c["total"] < full:
+            return ("can be used, but reports less than 24 GB, so Qwen4 does not fit. Error correction (ECC) is probably on. "
+                    f"To turn it off: `sudo nvidia-smi -i {c['index']} -e 0`, restart the computer, run setup again.")
+        return "can be used"
+    if c["cc"] in ("6.0", "6.1"):
+        need = min(b["min_vram_mb"] for b in cat["backends"] if b["cc"] == c["cc"] and b["gpu_count"] == 1)
+        return f"has too little memory: about {need / 1024:.0f} GB are needed."
+    return "is not a Pascal card of a supported kind."
+
+
+def check(verbose=True):
+    """Prints what was found. -> (usable groups, catalog). Stops when nothing can run."""
+    cat = catalog()
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        fail("Tenseries runs on 64-bit Linux on Intel or AMD processors only.")
+    cards, drv, problem = gpus()
+    if problem:
+        fail(problem + "\nInstall the driver first. On Ubuntu: open \"Additional Drivers\", choose version 580 (or 535), and restart."
+             "\nVersion 580 is the last driver series for Pascal cards. More: docs/troubleshooting.md")
+    major = int(drv.split(".")[0]) if drv and drv.split(".")[0].isdigit() else 0
+    if major and major < MIN_DRIVER:
+        fail(f"the NVIDIA driver is too old ({drv}). Version {MIN_DRIVER} or newer is needed; 580 is a good choice.")
+    grp = groups(cat, cards)
+    used = {c["index"] for cs, _ in grp for c in cs}
+    total, avail = ram_gb()
+    if verbose:
+        say(f"Driver:  {drv}")
+        for c in cards:
+            say(f"Card {c['index']}:  {c['name']}, {c['total'] / 1024:.0f} GB - {verdict(c, used, cat)}")
+        say(f"Memory:  {total:.0f} GB, {avail:.0f} GB free")
+    if not grp:
+        fail("no usable card, or set of cards, was found. See \"Supported cards\" in README.md.")
+    return grp, cat
+
+
+# ------------------------------------------------------------------ model files
+def target(cat, mid, f, models_dir):
+    """Path of one model file: the catalog's own path for it."""
+    m = next(x for x in cat["models"] if x["id"] == mid)
+    own = read_json(MODEL_FILES, {}).get(mid, {})
+    return own.get(f["for"]) or (m.get(f["for"]) or m.get("env", {}).get(f["for"])).replace("{models}", models_dir)
+
+
+def missing(cat, mid, models_dir):
+    out = []
+    for f in cat["downloads"][mid]["files"]:
+        p = target(cat, mid, f, models_dir)
+        if not (os.path.exists(p) and os.path.getsize(p) == f["size"]):
+            out.append((f, p))
+    return out
+
+
+def sha256(path, label):
+    h, n, size, t = hashlib.sha256(), 0, os.path.getsize(path), 0
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(8 << 20)
+            if not b:
+                break
+            h.update(b)
+            n += len(b)
+            if time.time() - t > 0.5:
+                t = time.time()
+                progress(f"checking {label}", n, size)
+    progress(f"checking {label}", size, size, end=True)
+    return h.hexdigest()
+
+
+def progress(label, n, size, speed=None, end=False):
+    if sys.stdout.isatty() or end:
+        s = f"  {label}: {n / size * 100:5.1f}% of {gb(size)}"
+        if speed:
+            left = (size - n) / speed
+            s += f", {speed / 1e6:.0f} MB/s, about {left / 60:.0f} min left" if left >= 60 else f", {speed / 1e6:.0f} MB/s"
+        sys.stdout.write(("\r" if sys.stdout.isatty() else "") + s.ljust(78) + ("\n" if end else ""))
+        sys.stdout.flush()
+
+
+def fetch(url, dest, size, digest, label):
+    """Download with resume; the file gets its final name only after the checksum matched."""
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    part = dest + ".part"
+    tries = 0
+    while True:
+        have = os.path.getsize(part) if os.path.exists(part) else 0
+        if have > size:
+            os.unlink(part)
+            have = 0
+        if have == size:
+            break
+        start = have
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "tenseries", **({"Range": f"bytes={have}-"} if have else {})})
+            with urllib.request.urlopen(req, timeout=60) as r:
+                if have and r.status != 206:         # server ignored the resume request
+                    have = start = 0
+                t0 = shown = time.time()
+                with open(part, "ab" if have else "wb") as f:
+                    while True:
+                        b = r.read(1 << 20)
+                        if not b:
+                            break
+                        f.write(b)
+                        have += len(b)
+                        if time.time() - shown > 0.5:
+                            shown = time.time()
+                            progress(label, have, size, (have - start) / max(shown - t0, 0.1))
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403, 404):
+                fail(f"{url} is not available (error {e.code}). Please report this.")
+            err = e
+        except OSError as e:
+            if getattr(e, "errno", None) == 28:
+                fail("the disk is full. Free some space and run the same command again; it continues where it stopped.")
+            err = e
+        except Exception as e:                       # cut connection (http.client.IncompleteRead ...)
+            err = e
+        else:
+            err = None
+        if have > start:
+            tries = 0
+        if have < size:
+            tries += 1
+            if tries > 8:
+                fail(f"the download keeps failing ({err}). Run the same command again later; it continues where it stopped.")
+            time.sleep(min(2 ** tries, 30))
+    progress(label, size, size, end=True)
+    if sha256(part, label) != digest:
+        os.unlink(part)
+        fail(f"{os.path.basename(dest)} was damaged during the download and has been deleted. Run the same command again.")
+    os.replace(part, dest)
+
+
+def use_folder(cat, mid, folder, need, verify=True):
+    """Take model files that are already on this computer. They stay where they are. -> files still missing"""
+    folder = os.path.abspath(os.path.expanduser(folder))
+    if not os.path.isdir(folder):
+        say(f"  {folder} is not a folder.")
+        return need
+    found = {}
+    for d, _, names in os.walk(folder):
+        for n in names:
+            found.setdefault(n, os.path.join(d, n))
+    own, left = read_json(MODEL_FILES, {}), []
+    for f, p in need:
+        q = found.get(os.path.basename(f["file"]))
+        if not q or os.path.getsize(q) != f["size"]:
+            say(f"  {f['what']}: {os.path.basename(f['file'])} not found there" + (" (a file with this name has another size)" if q else ""))
+            left.append((f, p))
+        elif verify and sha256(q, f["what"]) != f["sha256"]:
+            say(f"  {q} differs from the supported file and is not used.")
+            left.append((f, p))
+        else:
+            own.setdefault(mid, {})[f["for"]] = q
+            say(f"  {f['what']}: using {q}")
+    write_json(MODEL_FILES, own)
+    return left
+
+
+def get_model(cat, mid, models_dir, folder=None, verify=True, download=True):
+    need = missing(cat, mid, models_dir)
+    name = next(m["name"] for m in cat["models"] if m["id"] == mid)
+    src = cat["downloads"][mid]
+    if need and folder:
+        need = use_folder(cat, mid, folder, need, verify)
+    if need and not download:
+        fail("model files are missing: " + ", ".join(os.path.basename(f["file"]) for f, _ in need))
+    while need:
+        todo = sum(f["size"] - (os.path.getsize(p + ".part") if os.path.exists(p + ".part") else 0) for f, p in need)
+        say(f"\n{name} needs {gb(todo)} from huggingface.co/{src['repo']} (licence: {src['license']}).")
+        for f, _ in need:
+            say(f"  {f['what']:14} {gb(f['size'])}")
+        os.makedirs(models_dir, exist_ok=True)
+        free = shutil.disk_usage(models_dir).free
+        say(f"  Folder: {models_dir} ({gb(free)} free)")
+        if free < todo + 2e9:
+            say(f"  Not enough space: {gb(todo + 2e9 - free)} more are needed. Free some space, or use another disk:\n"
+                "    tenseries setup --models-dir /path/on/another/disk")
+        a = ask("Download now? [Y/n, or the folder where you already have these files]", "y")
+        if a.lower() in ("n", "no"):
+            return False
+        if a.lower() not in ("y", "yes"):
+            need = use_folder(cat, mid, a, need, verify)
+            continue
+        if free < todo + 2e9:
+            fail("not enough disk space.")
+        for f, p in need:
+            fetch(f"https://huggingface.co/{src['repo']}/resolve/{src['revision']}/{f['file']}", p, f["size"], f["sha256"], f["what"])
+        need = missing(cat, mid, models_dir)
+    say(f"{name}: all files are in place.")
+    return True
+
+
+# ------------------------------------------------------------------ service
+def has_systemd():
+    r = run("systemctl", "--user", "show-environment", timeout=10)
+    return r is not None and r.returncode == 0
+
+
+def ensure_key():
+    if not os.path.exists(KEYFILE):
+        os.makedirs(CONF, exist_ok=True)
+        with os.fdopen(os.open(KEYFILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as f:
+            f.write("ts-" + secrets.token_urlsafe(32) + "\n")
+
+
+def service_env():
+    s = settings()
+    return {"PE_CONF_DIR": CONF, "PE_API_KEY_FILE": KEYFILE, "PE_HOST": s["host"], "PE_PORT": str(s["port"]),
+            "PE_BACKEND_PORT0": str(s["port"] + 1), "PE_MODELS_DIR": s["models_dir"], "PE_BIN_DIR": os.path.join(ROOT, "bin")}
+
+
+def write_unit():
+    q = lambda v: '"' + v.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%") + '"'
+    txt = ("[Unit]\nDescription=Tenseries language model server\nStartLimitIntervalSec=0\n\n[Service]\n"
+           + "".join(f"Environment={q(k + '=' + v)}\n" for k, v in service_env().items())
+           + f"ExecStart={q(sys.executable)} {q(os.path.join(ROOT, 'control', 'pe_control.py'))}\n"
+           "KillMode=mixed\nRestart=on-failure\nRestartSec=5\nTimeoutStopSec=60\n\n[Install]\nWantedBy=default.target\n")
+    os.makedirs(os.path.dirname(UNITFILE), exist_ok=True)
+    if not os.path.exists(UNITFILE) or open(UNITFILE).read() != txt:
+        with open(UNITFILE, "w") as f:
+            f.write(txt)
+        run("systemctl", "--user", "daemon-reload")
+
+
+def own_pid():
+    try:
+        pid = int(open(PIDFILE).read())
+        if b"pe_control.py" in open(f"/proc/{pid}/cmdline", "rb").read():
+            return pid
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def api(path, timeout=3):
+    s = settings()
+    host = "127.0.0.1" if s["host"] in ("0.0.0.0", "127.0.0.1") else s["host"]
+    req = urllib.request.Request(f"http://{host}:{s['port']}{path}", headers={"Authorization": "Bearer " + open(KEYFILE).read().strip()})
+    with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+def running():
+    try:
+        return api("/v1/status")
+    except (OSError, ValueError):
+        return None
+
+
+def port_taken(port):
+    import socket
+    with socket.socket() as k:
+        k.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            k.bind((settings()["host"], port))
+            return False
+        except OSError:
+            return True
+
+
+def answers(port):
+    import socket
+    with socket.socket() as k:
+        k.settimeout(1)
+        return k.connect_ex(("127.0.0.1", port)) == 0
+
+
+def own_engine_left():
+    """An engine that outlived a crash of the server: the server stops it itself when it starts."""
+    for f in glob.glob(os.path.join(CONF, "run", "*.pid")):
+        try:
+            with open(f) as p:
+                pid, exe = p.read().split(maxsplit=1)
+            if open(f"/proc/{int(pid)}/cmdline", "rb").read().split(b"\0")[0].decode() == exe.strip():
+                return True
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def start(wait=True):
+    if not os.path.exists(CONFIG):
+        fail("nothing is set up yet. Run `tenseries setup` first.")
+    ensure_key()
+    if running():
+        say("Tenseries is already running.")
+    else:
+        s = settings()
+        if port_taken(s["port"]):
+            fail(f"port {s['port']} is used by another program. Choose another one: tenseries setup --port {s['port'] + 100}")
+        for i in range(len(read_json(CONFIG, {}).get("deployments", []))):      # the engines use the ports after it
+            if answers(s["port"] + 1 + i) and not own_engine_left():
+                fail(f"port {s['port'] + 1 + i} is needed for an engine but used by another program. "
+                     f"Choose other ports: tenseries setup --port {s['port'] + 100}")
+        if has_systemd():
+            write_unit()
+            r = run("systemctl", "--user", "restart", UNIT, timeout=90)
+            if r is None or r.returncode:
+                fail("the service did not start: " + (r.stderr.strip() if r else "no answer from systemd"))
+        else:
+            os.makedirs(os.path.dirname(LOGFILE), exist_ok=True)
+            with open(LOGFILE, "a") as log:
+                p = subprocess.Popen([sys.executable, os.path.join(ROOT, "control", "pe_control.py")], env={**os.environ, **service_env()},
+                                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+            with open(PIDFILE, "w") as f:
+                f.write(str(p.pid))
+    if wait:
+        wait_ready()
+
+
+def wait_ready(limit=900):
+    say("Loading the model. The first start can take a few minutes ...")
+    t0, seen = time.time(), 0
+    while time.time() - t0 < limit:
+        st = running()
+        if st:
+            seen = time.time()
+            on = [d for d in st["deployments"] if d["enabled"]]
+            for d in on:
+                if d["state"] == "error":
+                    say(f"\n{d['model_name']} could not start: {d['last_error']}")
+                    fail("see docs/troubleshooting.md, or run `tenseries logs`.")
+            if on and all(d["state"] == "ready" for d in on):
+                return where()
+        elif time.time() - (seen or t0) > 30:
+            fail("the server does not answer. `tenseries logs` shows why.")
+        time.sleep(1)
+    fail("the model is still loading after 15 minutes. `tenseries status` shows the state.")
+
+
+def where():
+    s = settings()
+    say("\nReady.")
+    say(f"  Monitor page:   http://127.0.0.1:{s['port']}/monitor")
+    say(f"  API address:    http://127.0.0.1:{s['port']}/v1")
+    if s["host"] == "0.0.0.0":
+        say(f"  From other computers in your network: use this computer's address instead of 127.0.0.1")
+    say("  API key:        run `tenseries key` to show it. The monitor page and your apps ask for it.")
+
+
+def stop(quiet=False):
+    pid, was = own_pid(), False
+    if has_systemd() and os.path.exists(UNITFILE):
+        r = run("systemctl", "--user", "is-active", UNIT)
+        was = bool(r and r.stdout.strip() in ("active", "activating"))
+        run("systemctl", "--user", "stop", UNIT, timeout=90)
+    if pid:
+        was = True
+        os.kill(pid, signal.SIGTERM)
+        for _ in range(120):
+            if own_pid() is None:
+                break
+            time.sleep(0.5)
+        else:
+            os.kill(pid, signal.SIGKILL)
+    if os.path.exists(PIDFILE):
+        os.unlink(PIDFILE)
+    if not quiet:
+        say("Stopped." if was else "Tenseries was not running.")
+    return was
+
+
+def autostart(on):
+    if not has_systemd():
+        say("Automatic start needs systemd, which is not available here.")
+        return False
+    write_unit()
+    if on:
+        run("systemctl", "--user", "enable", UNIT)
+        r = run("loginctl", "enable-linger")
+        if r is None or r.returncode:
+            say("It will start when you log in. To start it already when the computer starts, run once:\n"
+                "    sudo loginctl enable-linger $USER\n(sudo is needed because this allows your programs to run while you are not logged in)")
+        else:
+            say("Tenseries will start with the computer.")
+    else:
+        run("systemctl", "--user", "disable", UNIT)
+        say("Tenseries will not start by itself any more.")
+    return True
+
+
+# ------------------------------------------------------------------ setup
+def recommended(o, cards):
+    low = o.get("recommended_below")                   # another value for smaller cards
+    return low["value"] if low and min(c["total"] for c in cards) < low["vram_mb"] else o.get("recommended", "")
+
+
+def deployment(b, m, cards):
+    d = {"id": f"{m['id'].split('-')[0]}-{'-'.join(str(c['index']) for c in cards)}", "model": m["id"], "backend": b["id"],
+         "gpus": [c["index"] for c in cards], "enabled": True, "vision": True,
+         "options": {o["env"]: recommended(o, cards) for o in b.get("options", []) if recommended(o, cards) != ""}}
+    d.update(b.get("defaults", {}))
+    return d
+
+
+def fit_pool(d, cat, cards):
+    """The presets use almost the whole card. If the desktop or another program holds some of it, take less context memory."""
+    b = next(x for x in cat["backends"] if x["id"] == d["backend"])
+    held = max(c["used"] for c in cards if c["index"] in d["gpus"])
+    if str(d["options"].get("PE_KV_RAM_GB", "0")) not in ("", "0"):      # this engine measures the free memory and moves the rest to RAM
+        if min(c["total"] - c["used"] for c in cards if c["index"] in d["gpus"]) < b["min_vram_mb"]:
+            say(f"\nNote: other programs, for example the desktop, use {held / 1024:.1f} GB on the card. It will work more slowly than it could. "
+                "Close them if you can; `nvidia-smi` lists them.")
+        return
+    if held <= 60 or "pool_tokens" not in d:
+        return
+    cut = -int(-held // (2 * b["pool_mib_per_4096"])) * 8192
+    if d["pool_tokens"] - cut < 65536:
+        fail(f"other programs use {held / 1024:.1f} GB on the card. Close them and run `tenseries setup` again. `nvidia-smi` lists them.")
+    d["pool_tokens"] = (d["pool_tokens"] - cut) // 8192 * 8192
+    say(f"\nOther programs, for example the desktop, use {held / 1024:.1f} GB on the card. The context memory was set to {d['pool_tokens']:,} tokens so that everything fits.")
+
+
+def setup(a):
+    global ASSUME_YES
+    ASSUME_YES = a.yes
+    say("Checking this computer\n")
+    grp, cat = check()
+    s = settings()
+    if a.models_dir:
+        s["models_dir"] = os.path.abspath(os.path.expanduser(a.models_dir))
+    if a.port:
+        s["port"] = a.port
+    os.makedirs(CONF, mode=0o700, exist_ok=True)
+    os.chmod(CONF, 0o700)
+    old = read_json(CONFIG, {"deployments": []})
+    if a.model and not any(m["id"] == a.model for _, ch in grp for _, m in ch):
+        fail(f"{a.model} does not run on these cards. `tenseries models` lists what does.")
+    deps, new, need_ram = [], [], 0
+    for cards, ch in grp:
+        names = " + ".join(c["name"] for c in cards)
+        if a.model:
+            ch = [x for x in ch if x[1]["id"] == a.model]
+            if not ch:
+                continue
+        cur = next((d for d in old["deployments"] if d["gpus"] == [c["index"] for c in cards]), None)
+        pick = next((i for i, (b, m) in enumerate(ch) if cur and b["id"] == cur["backend"] and m["id"] == cur["model"]), 0)
+        if len(ch) > 1 or len(grp) > 1:
+            say(f"\nWhich model should run on {names}?")
+            for i, (b, m) in enumerate(ch):
+                size = sum(f["size"] for f in cat["downloads"][m["id"]]["files"])
+                note = "  (in use now)" if cur and i == pick else "  (recommended)" if not cur and i == 0 else ""
+                say(f"  {i + 1}  {m['name']}, {gb(size)}{note}")
+            say("  0  none")
+            while True:
+                r = ask(f"Number [{pick + 1}]:", str(pick + 1))
+                if r.isdigit() and int(r) <= len(ch):
+                    break
+            if r == "0":
+                continue
+            pick = int(r) - 1
+        else:
+            say(f"\n{names} will run {ch[0][1]['name']}.")
+        b, m = ch[pick]
+        if not os.access(os.path.join(ROOT, "bin", b["binary"]), os.X_OK):
+            fail(f"the program {b['binary']} is missing. Install again, or build it (docs/building.md).")
+        need_ram += m.get("ram_gb", 16)
+        same = cur and cur["model"] == m["id"] and cur["backend"] == b["id"]
+        deps.append(cur if same else deployment(b, m, cards))          # keep settings the user changed
+        if not same:
+            new.append(deps[-1])
+    if not deps:
+        fail("no model was chosen.")
+    total, _ = ram_gb()
+    if total < need_ram + RAM_RESERVE_GB:
+        fail(f"this needs about {need_ram + RAM_RESERVE_GB} GB of memory (RAM); this computer has {total:.0f} GB.")
+    write_json(SETTINGS, s)
+    for mid in dict.fromkeys(d["model"] for d in deps):
+        if not get_model(cat, mid, s["models_dir"], a.have, not a.no_verify, not a.no_download):
+            say("\nNothing was started. Run `tenseries setup` again when you want to continue.")
+            return
+    if not a.yes:
+        say("")
+        lan = yes("Allow other computers in your network to use it? They will need the API key.", s["host"] == "0.0.0.0")
+        s["host"] = "0.0.0.0" if lan else "127.0.0.1"
+    elif a.network:
+        s["host"] = "0.0.0.0"
+    ensure_key()
+    stop(quiet=True)                                    # before the new port and cards are written
+    now = gpus()[0]                                     # what others still use after our engines are gone
+    for d in new:
+        fit_pool(d, cat, now)
+    write_json(SETTINGS, s)
+    write_json(CONFIG, {"deployments": deps})
+    if not a.yes and has_systemd() and yes("Start it automatically with the computer?", True):
+        autostart(True)
+    if a.no_start:
+        say("\nSetup is complete. Start it with `tenseries start`.")
+    else:
+        start()
+
+
+def status():
+    st = running()
+    if not st:
+        say("Tenseries is not running. Start it with `tenseries start`.")
+        return
+    for d in st["deployments"]:
+        say(f"{d['model_name']} on card {', '.join(map(str, d['gpus']))}: {d['state']}" + (f" - {d['last_error']}" if d["last_error"] else ""))
+        table = (d.get("memory") or {}).get("ngram")     # Qwen4 only
+        if table and not table["ready"]:
+            part = f"{min(99, int(100 * table['in_ram_bytes'] / max(table['bytes'], 1)))}% of its {table['bytes'] / 1e9:.0f} GB table is in memory (RAM)"
+            say(f"  {part}. " + ("The rest is still loading; until then it writes more slowly." if table["fits"]
+                                 else "There is not enough free memory for the rest, so it writes more slowly."))
+    for g in st["gpus"]:
+        say(f"Card {g['index']} {g['name']}: {(g['mem_used_mb'] or 0) / 1024:.1f} of {(g['mem_total_mb'] or 0) / 1024:.1f} GB used, "
+            f"{g['temp'] or 0:.0f} C, {g['power_w'] or 0:.0f} W")
+    say(f"Monitor page: http://127.0.0.1:{settings()['port']}/monitor")
+
+
+def models():
+    grp, cat = check(verbose=False)
+    s = settings()
+    seen = set()
+    for cards, ch in grp:
+        for _, m in ch:
+            if m["id"] in seen:
+                continue
+            seen.add(m["id"])
+            size = sum(f["size"] for f in cat["downloads"][m["id"]]["files"])
+            say(f"{m['id']:24} {m['name']}, {gb(size)}, " + ("not downloaded" if missing(cat, m["id"], s["models_dir"]) else "downloaded"))
+    say("\nChoose one with `tenseries setup --model NAME`.")
+
+
+def logs(follow):
+    files = sorted(glob.glob(os.path.join(CONF, "logs", "*.log")))
+    if has_systemd() and os.path.exists(UNITFILE):
+        say("==== server")
+        subprocess.call(["journalctl", "--user", "-u", UNIT, "-n", "40", "--no-pager", "-o", "cat"])
+    if follow and files:
+        os.execvp("tail", ["tail", "-n", "40", "-F"] + files)
+    for f in files:
+        say(f"==== {f}")
+        subprocess.call(["tail", "-n", "40", f])
+
+
+def uninstall(a):
+    global ASSUME_YES
+    ASSUME_YES = a.yes
+    s = settings()
+    say("This removes the Tenseries program, its settings and the API key.")
+    if not a.yes and not yes("Continue?", False):
+        return
+    ours = os.path.join(DATA, "models")
+    size = sum(os.path.getsize(f) for f in glob.glob(os.path.join(s["models_dir"], "**", "*.gguf*"), recursive=True) if not os.path.islink(f))
+    drop = False
+    if size and os.path.realpath(s["models_dir"]) == os.path.realpath(ours):
+        drop = a.models or (not a.yes and yes(f"Delete the downloaded models too ({gb(size)})?", False))
+    stop(quiet=True)
+    if os.path.exists(UNITFILE):
+        run("systemctl", "--user", "disable", UNIT)
+        os.unlink(UNITFILE)
+        run("systemctl", "--user", "daemon-reload")
+    link = os.path.join(BINDIR, "tenseries")
+    if os.path.islink(link) and os.path.realpath(link).startswith(os.path.realpath(DATA) + os.sep):
+        os.unlink(link)
+    shutil.rmtree(CONF, ignore_errors=True)
+    if drop:
+        shutil.rmtree(ours, ignore_errors=True)
+    for name in ("app", "current"):                    # only what the installer created
+        p = os.path.join(DATA, name)
+        if os.path.islink(p):
+            os.unlink(p)
+        elif os.path.isdir(p):
+            shutil.rmtree(p, ignore_errors=True)
+    if os.path.isdir(DATA) and not os.listdir(DATA):
+        os.rmdir(DATA)
+    say("Tenseries was removed." + ("" if drop or not size else f" The models are still in {s['models_dir']}."))
+
+
+def update():
+    url = f"https://github.com/{REPO}/releases/latest/download/install.sh"
+    say("Getting the newest version ...")
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "tenseries"}), timeout=60) as r:
+            script = r.read()
+    except OSError as e:
+        fail(f"could not reach the download page ({e}).")
+    was = running() is not None
+    if subprocess.run(["sh", "-s", "--", "--no-setup"], input=script).returncode:
+        fail("the update did not finish. The old version is still in place.")
+    new = os.path.join(BINDIR, "tenseries")
+    if was:
+        stop(quiet=True)
+        os.execv(new, [new, "start"])
+
+
+def main():
+    p = argparse.ArgumentParser(prog="tenseries", description="Run language models on Pascal graphics cards.")
+    sub = p.add_subparsers(dest="cmd", metavar="COMMAND")
+    c = sub.add_parser("setup", help="choose a model, download it and start (can be run again at any time)")
+    c.add_argument("--model", help="model name from `tenseries models`")
+    c.add_argument("--models-dir", help="folder for the model files")
+    c.add_argument("--have", metavar="FOLDER", help="use model files that are already in this folder")
+    c.add_argument("--no-verify", action="store_true", help="with --have: skip the checksum")
+    c.add_argument("--no-download", action="store_true", help="stop if model files are missing instead of downloading them")
+    c.add_argument("--port", type=int, help="port of the server (default 18100; the engines use the ports after it)")
+    c.add_argument("--network", action="store_true", help="with --yes: allow other computers in the network")
+    c.add_argument("--no-start", action="store_true", help="do not start at the end")
+    c.add_argument("--yes", action="store_true", help="ask nothing, take the recommended answers")
+    sub.add_parser("check", help="show whether this computer can run Tenseries")
+    sub.add_parser("models", help="list the models for your cards")
+    sub.add_parser("start", help="start the server")
+    sub.add_parser("stop", help="stop the server")
+    sub.add_parser("restart", help="stop and start the server")
+    sub.add_parser("status", help="show what is running")
+    sub.add_parser("key", help="show the API key")
+    c = sub.add_parser("logs", help="show the last messages of the server and the engines")
+    c.add_argument("-f", "--follow", action="store_true", help="keep showing new messages")
+    c = sub.add_parser("autostart", help="start with the computer: on or off")
+    c.add_argument("state", choices=["on", "off"])
+    sub.add_parser("update", help="install the newest version")
+    c = sub.add_parser("uninstall", help="remove tenseries")
+    c.add_argument("--models", action="store_true", help="delete the downloaded models too")
+    c.add_argument("--yes", action="store_true", help="do not ask")
+    sub.add_parser("help", help="show this list")
+    a = p.parse_args()
+    if a.cmd in (None, "help"):
+        p.print_help()
+    elif a.cmd == "setup":
+        setup(a)
+    elif a.cmd == "check":
+        grp, _ = check()
+        say("\nThis computer can run Tenseries.")
+    elif a.cmd == "models":
+        models()
+    elif a.cmd == "start":
+        start()
+    elif a.cmd == "stop":
+        stop()
+    elif a.cmd == "restart":
+        stop(quiet=True)
+        start()
+    elif a.cmd == "status":
+        status()
+    elif a.cmd == "key":
+        ensure_key()
+        say(open(KEYFILE).read().strip())
+    elif a.cmd == "logs":
+        logs(a.follow)
+    elif a.cmd == "autostart":
+        autostart(a.state == "on")
+    elif a.cmd == "update":
+        update()
+    elif a.cmd == "uninstall":
+        uninstall(a)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        say("\nInterrupted. Run the same command again to continue.")
+        sys.exit(130)

@@ -1,0 +1,175 @@
+# Tenseries: LLM inference for NVIDIA Pascal GPUs
+
+Run current large language models (LLMs) locally on NVIDIA Pascal cards. Cards such as the Tesla P100, the Quadro P6000 and the GeForce GTX 1080 Ti are from 2016 and 2017, but they still have plenty of memory and compute. Since I'm a proud owner of both archetypes of these cards of this generation, the sm_60 and sm_61, I decided to squeeze the most out of them, since in my opinion the world has left them behind for no reason. So what if they don't have tensor cores? I'll make them work their best anyway!
+
+Tenseries is a standalone inference engine for Pascal GPUs, with its own CUDA kernels. It uses [llama.cpp](https://github.com/ggml-org/llama.cpp) as a library for tokenizing, sampling, chat templates and image encoding.
+
+You get:
+
+- a server on your own computer that works with apps made for the OpenAI or Anthropic API
+- several requests at the same time, and long contexts
+- image input
+- a monitor page in the browser that shows the cards, the speed and every request
+
+It is an early version. Currently Linux only, but a Windows release is also planned if enough people ask for it.
+
+## Supported cards
+
+| Cards | Models | State |
+| --- | --- | --- |
+| Quadro P6000 (24 GB) | Qwen4 35B-A3B, or Muse Glimmer 1.5 30B | tested |
+| Two 16 GB cards of the P100 kind: Tesla P100 16 GB, Quadro GP100 | Muse Glimmer 1.5 30B, split over both cards | tested with one GP100 and one P100 |
+| One Tesla P100 16 GB or Quadro GP100 | Muse Glimmer 1.5 30B | tested |
+| Tesla P100 12 GB | Muse Glimmer 1.5 30B | tested only on a 16 GB P100 limited to 12 GB |
+| GeForce GTX 1080 Ti (11 GB) | Muse Glimmer 1.5 30B, up to 3 requests at the same time | tested only on a P6000 limited to 10.5 GB, **not on a real 1080 Ti** |
+| Tesla P40 (24 GB) | the same as the P6000 | should work, but **not tested** since I don't have one of those |
+| Quadro P5000 (16 GB), Titan X (Pascal) and Titan Xp (12 GB) | Muse Glimmer 1.5 30B | should work, but **not tested** |
+
+With more cards you can run one model on each group at the same time. On the smaller cards, the context that does not fit on the card goes to the RAM, so offloading is supported.
+
+**Not supported:** cards with less than about 10.5 GB (GTX 1080, 1070 and so on), cards from other generations, Windows and macOS. I will eventually test if I can get acceptable speeds with 8GB cards of the same generation but that is not guaranteed.
+
+**Not tested yet:** Currently only tested on my own barebones Ubuntu server 24.04. Reports and ideas are always appreciated, but as usual, try to think with your head before letting the AI decide what to write in the reports please. 
+
+## What you need
+
+- 64-bit Linux: Ubuntu 22.04, Debian 12, Fedora 36, or newer
+- the NVIDIA driver, version 525 to 580 (580 is the last series for Pascal cards)
+- enough memory (RAM), see the table below
+- for Tesla cards: real cooling. They have no fan of their own, and the airflow of a normal case is **not** enough. They need an air duct with fans that push air straight through the card. My own setup is a 3D-printed duct with two 40 mm Delta fans (6000 rpm)
+- free disk space: about 40 GB for Qwen4, about 17 GB for Muse Glimmer
+
+No need for CUDA, a compiler or Docker.
+
+### How much RAM
+
+| What you run | Works from | Recommended | Why |
+| --- | --- | --- | --- |
+| Muse Glimmer on a 24 GB card or on two 16 GB cards | 16 GB | 16 GB | everything fits on the cards |
+| Muse Glimmer on a single P100, GP100 or 1080 Ti | 16 GB | 32 GB | context that does not fit on the card goes to RAM, up to 8 GB |
+| Qwen4 | 16 GB, but slower | 32 GB | its 22 GB table should fit into free memory; what does not fit is read from the disk |
+| Both at the same time | 32 GB, but slower | 48 GB, or 64 GB if Muse runs on a single small card | the needs of both add up |
+
+Rule of thumb: a lot of VRAM and only Muse? 16 GB is fine. In all other cases, get at least 32 GB. The values are calculated from what the engines use on my computer with 54 GB; I have not tried smaller ones.
+
+## Install
+
+Open a terminal, copy this line into it and press Enter:
+
+```sh
+curl -fsSL https://github.com/LeSnekAuChocolat/Tenseries/releases/latest/download/install.sh -o install.sh && sh install.sh
+```
+
+The installer checks your computer, lets you choose a model that fits your cards, downloads it and starts it. If a download is interrupted, run `tenseries setup`: it continues where it stopped.
+
+Everything goes into your home folder. The installer does not use `sudo`.
+
+At the end you see the address of the monitor page, normally <http://127.0.0.1:18100/monitor>. The page asks for your API key. This command shows the key:
+
+```sh
+tenseries key
+```
+
+## First request
+
+```sh
+curl http://127.0.0.1:18100/v1/chat/completions \
+  -H "Authorization: Bearer $(tenseries key)" \
+  -H "Content-Type: application/json" \
+  -d '{"messages": [{"role": "user", "content": "Write a haiku about old graphics cards."}]}'
+```
+
+## Connect an app
+
+In apps that support the OpenAI API ("OpenAI compatible", "custom endpoint"), enter:
+
+| Field | Value |
+| --- | --- |
+| Address (base URL) | `http://127.0.0.1:18100/v1` |
+| API key | the output of `tenseries key` |
+| Model | `qwen4-35b-a3b` or `muse-glimmer-1.5-30b` |
+
+Apps for the Anthropic API use the address `http://127.0.0.1:18100` without `/v1`, and the same key.
+
+To use it from another computer, run `tenseries setup` again and answer yes to the network question. Then use the address of the computer with the cards instead of `127.0.0.1`. The connection is not encrypted, so do this only in a network you trust, and do not open the port to the internet.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `tenseries setup` | choose another model or change the basic settings |
+| `tenseries status` | show what is running |
+| `tenseries start`, `stop`, `restart` | start or stop the server |
+| `tenseries key` | show the API key |
+| `tenseries logs` | show the last messages, useful when something fails |
+| `tenseries autostart on` / `off` | start with the computer, or not |
+| `tenseries update` | install the newest version |
+| `tenseries uninstall` | remove it; asks before deleting models |
+
+## Measured speeds
+
+Our own measurements, in tokens per second. "Reading" is the processing of your prompt, "writing" is the answer. They depend on the length of the context and on the temperature of the card.
+
+| Cards and model | Reading | Writing, 1 request | Writing, 4 requests together |
+| --- | --- | --- | --- |
+| P6000, Qwen4 35B-A3B | about 1600 (30,000-token prompt) | about 92 with a short prompt, about 85 after 30,000 tokens | about 170 |
+| GP100 + P100, Muse Glimmer 1.5 30B | about 440 (6,400-token prompt), about 420 (29,000) | about 45 | about 95 |
+| P6000, Muse Glimmer 1.5 30B | about 200 (34,000-token prompt) | about 25 | about 52 |
+| One P100 16 GB, Muse Glimmer 1.5 30B | about 220 (8,000-token prompt) | about 30 | about 59 |
+| P6000 limited to 10.5 GB (stands in for a 1080 Ti), Muse Glimmer 1.5 30B | about 220 (8,000-token prompt) | 21 to 25 | not possible, 3 at most |
+
+With long contexts the smaller cards get slower, because more of the context is in RAM. On cards below 14 GB, images are processed by the CPU: one request with an image took about 52 seconds (on my Xeon E5-2680 v3) instead of 12 on the GPU.
+
+After a start, Qwen4 first loads its n-gram table (22 GB) into free memory. That takes less than a minute from a fast SSD and longer from a hard disk. Until it is done, or if there is not enough free memory for all of it, Qwen4 writes more slowly. The monitor page shows the state.
+
+### Even faster, slightly less exact
+
+The numbers above are with the exact settings, which are the default. If you can live with a very small loss in accuracy, you can switch on more speed in the settings on the monitor page:
+
+| Setting | Cards | What it brings |
+| --- | --- | --- |
+| 8-bit activations in prompt processing | P6000, P40, 1080 Ti | reads prompts faster: 2030 instead of 1630 tokens per second with Qwen4 (30,000-token prompt), 300 instead of 220 with Muse Glimmer (5,200 tokens). Writing speed stays the same |
+| fp16 attention | P100, GP100 | with very long contexts, writes about 10 to 17% faster and reads about 4% faster. Little gain with short ones |
+
+We have only checked the accuracy with short tests, so try them with your own work. Both can be switched off again at any time.
+
+### Compared with llama.cpp
+
+Tokens per second, higher is better. Same cards, same model files, same prompts.
+
+| Cards and model | Test | llama.cpp | llama.cpp with Pascal patches | Tenseries |
+| --- | --- | --- | --- | --- |
+| P6000, Qwen4 | reading 30,000 tokens | 783 | 561 | **1632** |
+| | writing after that prompt | 40 | 46 | **87** |
+| | writing, 1 request | 51 | 55 | **92** |
+| | writing, 4 requests together | 106 | 111 | **169** |
+| P6000, Muse Glimmer | reading 5,200 tokens | **250** | 249 | 221 |
+| | writing, 1 request | 15.4 | 16.6 | **25** |
+| | writing, 4 requests together | 36 | 36 | **51** |
+| GP100 + P100, Muse Glimmer | reading 5,200 tokens | 335 | 334 | **444** |
+| | writing, 1 request | 21 | 26 | **46** |
+| | writing, 4 requests together | 48 | 51 | **97** |
+| One P100, Muse Glimmer | reading 5,200 tokens | 184 | 184 | **239** |
+| | writing, 1 request | 12.7 | 17.7 | **30** |
+| | writing, 4 requests together | 29 | 32 | **59** |
+
+How it was measured (December 2026): unmodified llama.cpp b13604 with all layers on the card, flash attention, a context of 65,536 tokens and, on two cards, the tensor split. The patches are [llama-cpp-p100-patches](https://github.com/shinbunbun/llama-cpp-p100-patches) by shinbunbun: version 1.1.0 for Qwen4, and our own port to b13604 for Muse Glimmer. No speculative decoding, no image encoder loaded. Reading, and writing after a long prompt, are the best of two runs; for Qwen4 with the patches we used the settings that did best out of three. For Qwen4, the n-gram table was completely in memory for every program, and the card was cooled to 60 °C before each run. llama.cpp also runs on many other cards and with many other models; Tenseries does not.
+
+## More
+
+- [When something does not work](docs/troubleshooting.md)
+- [Settings](docs/settings.md)
+- [Building from source](docs/building.md)
+- [Notes for developers](docs/developers.md)
+
+## Licence
+
+Copyright (c) 2026 The Tenseries devs.
+
+Tenseries is open source under the [Mozilla Public License 2.0](LICENSE) (MPL 2.0). In short: you may use, change, share and sell it. If you pass on a version with changes to our files, you must make the source code of these files available under the same licence. The licence text is what counts, not this summary.
+
+**Did you improve something? Please send it back as a pull request**, so that everyone with an old card benefits.
+
+This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. This notice applies to all files in this repository. The source code of the prebuilt release is at https://github.com/LeSnekAuChocolat/Tenseries.
+
+Parts by others and their licences are listed in [THIRD_PARTY.md](THIRD_PARTY.md). The models are not part of this project; each has its own licence (both are Apache-2.0).
