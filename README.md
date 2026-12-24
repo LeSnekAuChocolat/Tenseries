@@ -164,7 +164,7 @@ How it was measured (December 2026): unmodified llama.cpp b13604 with all layers
 
 ## Licence
 
-Copyright (c) 2026 The Tenseries devs.
+Copyright (c) 2026 LeSnekAuChocolat and the Tenseries devs.
 
 Tenseries is open source under the [Mozilla Public License 2.0](LICENSE) (MPL 2.0). In short: you may use, change, share and sell it. If you pass on a version with changes to our files, you must make the source code of these files available under the same licence. The licence text is what counts, not this summary.
 
