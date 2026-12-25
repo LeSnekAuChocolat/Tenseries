@@ -30,6 +30,11 @@ The second part is the n-gram table, which has its own name (`...-ngram-Q8_0.ggu
 **Cascade 3 does not accept images.**
 The model only reads text. Use Qwen4 or Muse Glimmer for images.
 
+## Helper cards for Cascade 3
+
+**The idle P100 or GP100 does not help.**
+It needs `"helpers": true` in the entry of Cascade 3 in `config.json`, at least 2,000 MB of free memory on that card, and a prompt of more than about 6,000 tokens. The log says at the start of the engine which cards were chosen. See [Settings](settings.md).
+
 ## Cards
 
 **A Tesla P40 or P6000 "reports less than 24 GB".**

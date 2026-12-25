@@ -14,6 +14,17 @@ Most settings are on the monitor page under "Settings". Each one has a short exp
 | Card memory for experts, in GB (Cascade 3) | Experimental. Keeps only a part of the model on the card and the rest in RAM (up to 16.5 GB). This frees card memory, but reading and writing get slower. Empty: everything on the card. |
 | fp16 attention | Faster with very long contexts, with slightly rougher math (P100, GP100). Off by default. |
 
+## Cascade 3: let an idle P100 or GP100 help (experimental)
+
+If the computer also has a P100 or GP100, it can take over part of the work while Cascade 3 reads long prompts. In our test, a GP100 with Muse loaded on it made reading 26% faster with 60,000 tokens and 36% faster with 100,000. Prompts below about 6,000 tokens and writing stay the same.
+
+It is off by default. To switch it on, open `~/.config/tenseries/config.json`, add `"helpers": true` to the entry of Cascade 3 and run `tenseries restart`.
+
+- A card only helps if at least 2,000 MB of its memory are free after its own model has loaded. With Muse on a P100 that is usually not the case.
+- While the other model is answering, Cascade works alone from its next step on. An answer that starts in the middle of a step can take a little longer: up to 0.5 seconds more in our test.
+- The memory is given back after 30 seconds without a long prompt.
+- After a start of the computer, Cascade 3 is started last, so that it sees how much room the other cards have. This order is not tested with a real restart yet. If `tenseries logs` says "helper cards none", restart Cascade 3 on the monitor page.
+
 ## Basic settings
 
 These are set with `tenseries setup`. Run it again to change them; it keeps the rest.

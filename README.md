@@ -4,10 +4,17 @@ Run current large language models (LLMs) locally on NVIDIA Pascal cards. Cards s
 
 Tenseries is a standalone inference engine for Pascal GPUs, with its own CUDA kernels. It uses [llama.cpp](https://github.com/ggml-org/llama.cpp) as a library for tokenizing, sampling, chat templates and image encoding.
 
+Three models run with it:
+
+- **Qwen4 35B-A3B**: reads text and images. Needs a 24 GB card and plenty of RAM.
+- **Muse Glimmer 1.5 30B**: reads text and images. The only one that also runs on smaller cards, from about 10.5 GB.
+- **Nemotron Cascade 3 30B-A3B** (new in 0.2.0): text only. Writes the fastest of the three. Needs a 24 GB card.
+
 You get:
 
 - a server on your own computer that works with apps made for the OpenAI or Anthropic API
 - several requests at the same time, and long contexts
+- agents that share a long system prompt: with Muse Glimmer on two cards, the shared part is read only once
 - image input (Qwen4 and Muse Glimmer)
 - a monitor page in the browser that shows the cards, the speed and every request
 
@@ -25,7 +32,7 @@ It is an early version. Currently Linux only, but a Windows release is also plan
 | Tesla P40 (24 GB) | the same as the P6000 | should work, but **not tested** since I don't have one of those |
 | Quadro P5000 (16 GB), Titan X (Pascal) and Titan Xp (12 GB) | Muse Glimmer 1.5 30B | should work, but **not tested** |
 
-With more cards you can run one model on each group at the same time. On the smaller cards, the context that does not fit on the card goes to the RAM, so offloading is supported.
+With more cards you can run one model on each group at the same time. If one of them is Cascade 3, a P100 or GP100 with enough free memory can also help it to read long prompts, even while another model is loaded there. This is experimental and off by default; the setting is called `"helpers"`, see [Settings](docs/settings.md). On the smaller cards, the context that does not fit on the card goes to the RAM, so offloading is supported.
 
 **Not supported:** cards with less than about 10.5 GB (GTX 1080, 1070 and so on), cards from other generations, Windows and macOS. I will eventually test if I can get acceptable speeds with 8GB cards of the same generation but that is not guaranteed.
 

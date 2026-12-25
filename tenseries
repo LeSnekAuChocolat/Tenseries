@@ -696,7 +696,8 @@ def models():
                 continue
             seen.add(m["id"])
             size = sum(f["size"] for f in cat["downloads"][m["id"]]["files"])
-            say(f"{m['id']:24} {m['name']}, {gb(size)}, " + ("not downloaded" if missing(cat, m["id"], s["models_dir"]) else "downloaded"))
+            big = all(b.get("min_vram_mb", 0) > 23000 for b in cat["backends"] if m["id"] in b["models"])
+            say(f"{m['id']:24} {m['name']}, {gb(size)}, " + ("needs a 24 GB card, " if big else "") + ("not downloaded" if missing(cat, m["id"], s["models_dir"]) else "downloaded"))
     say("\nChoose one with `tenseries setup --model NAME`.")
 
 

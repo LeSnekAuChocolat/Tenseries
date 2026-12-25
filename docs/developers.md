@@ -38,7 +38,7 @@ An engine is a program in `bin/`:
 - `pe-qwen4-sm61`: `MODEL PORT POOL_TOKENS SLOTS [MMPROJ]`, with the n-gram file in the variable `PE_NGRAM`
 - `pe-cascade-sm61`: `MODEL PORT POOL_TOKENS SLOTS`
 
-Options are environment variables, listed in the catalog. `GET /health` reports the state. SIGTERM ends the engine.
+Options are environment variables, listed in the catalog. Not in the catalog, for Cascade 3 only: `PE_HELPERS=1`, `PE_HELPERS_OF` and `PE_HELPERS_PORT` (cards that help to read long prompts; the front server sets them when the deployment has `"helpers": true`, and `CUDA_VISIBLE_DEVICES` then lists the helper cards after the own one) and `PE_GX` (experts with at most this many tokens use another kernel in short prompts, default 4, 0 = off). `GET /health` reports the state. SIGTERM ends the engine.
 
 ## API
 
