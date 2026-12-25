@@ -31,6 +31,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <functional>
 #include <random>
 #include <set>
 #include <string>
@@ -338,13 +339,16 @@ struct Follower {
     bool stopped = false, eos = false;
     std::string stopping_word;
     size_t max_stop = 0;
+    std::function<bool()> gone;       // the client has closed the connection (set by the caller; asked while nothing is written, e.g. during the prompt)
 
     // waits for new tokens; returns the newly emitted chunk; finished = no more chunks will follow
     common_chat_input step(bool& finished, std::vector<llama_token>& new_toks) {
         std::vector<llama_token> nt; bool done;
         {
             std::unique_lock<std::mutex> lk(r->mu);
-            r->cv.wait(lk, [&] { return r->toks.size() > consumed || r->done; });
+            // while the prompt is read nothing is written, so ask every 500 ms whether the client is still there; if not, cancel (the scheduler checks between batches)
+            while (!r->cv.wait_for(lk, std::chrono::milliseconds(500), [&] { return r->toks.size() > consumed || r->done; }))
+                if (gone && !r->cancel) { lk.unlock(); const bool g = gone(); lk.lock(); if (g) r->cancel = true; }
             nt.assign(r->toks.begin() + consumed, r->toks.end()); consumed = r->toks.size(); done = r->done;
         }
         char buf[512];
@@ -456,8 +460,10 @@ static void run_completion(const httplib::Request& req, httplib::Response& res, 
     };
 
     if (!r->params.stream) {
+        fw->gone = [&req] { return req.is_connection_closed(); };
         bool fin = false;
-        while (!fin) { std::vector<llama_token> nt; fw->step(fin, nt); }
+        int64_t asked = ggml_time_us();   // step() asks for a lost client only while no token comes, and here nothing is written that could fail
+        while (!fin) { std::vector<llama_token> nt; fw->step(fin, nt); if (!r->cancel && ggml_time_us() - asked > 500000) { asked = ggml_time_us(); if (fw->gone()) r->cancel = true; } }
         fw->wait_done();
         if (!r->error.empty()) { send_error(res, r->error, ERROR_TYPE_EXCEED_CONTEXT_SIZE); return; }
         auto f = make_final(false);
@@ -469,6 +475,7 @@ static void run_completion(const httplib::Request& req, httplib::Response& res, 
     struct St { bool began = false, fin = false, ended = false; };
     auto st = std::make_shared<St>();
     res.set_chunked_content_provider("text/event-stream", [r, fw, state, st, rt, make_partial, make_final](size_t, httplib::DataSink& sink) {
+        fw->gone = [&sink] { return !sink.is_writable(); };   // valid during this call, which is where step() runs
         auto write = [&](const std::string& s) { return s.empty() || sink.write(s.data(), s.size()); };
         auto emit = [&](server_task_result& x) {
             x.update(*state);

@@ -20,7 +20,9 @@ import itertools
 import json
 import os
 import secrets
+import select
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -1028,6 +1030,30 @@ class Handler(BaseHTTPRequestHandler):
             raise ClientGone() from e
 
     # -- proxy
+    def _watch_client(self, engine_sock, gone, done):
+        """Nothing is sent while a prompt is read, so a client that leaves is only seen by watching its connection.
+        Then the engine's connection is shut down and the engine drops the request."""
+        # poll(), not select(): select() fails for file numbers >= 1024. A client that only closes its sending side counts as gone (rare for HTTP).
+        try:
+            pl = select.poll(); pl.register(self.connection, select.POLLIN | select.POLLHUP | select.POLLERR)
+        except (OSError, ValueError):
+            return
+        while not done.wait(0.5):
+            try:
+                ev = pl.poll(0)
+                if not ev or (not (ev[0][1] & (select.POLLHUP | select.POLLERR)) and self.connection.recv(1, socket.MSG_PEEK)):
+                    continue
+            except OSError:
+                pass
+            if done.is_set():
+                return
+            gone.set()
+            try:
+                engine_sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            return
+
     def proxy(self, raw, method):
         path = self.path
         model, stream, req = None, False, None
@@ -1067,6 +1093,7 @@ class Handler(BaseHTTPRequestHandler):
         cap = Capture()
         sent_headers, is_sse_resp = [False], [False]
         conn = None
+        gone, done = threading.Event(), threading.Event()
         try:
             conn = http.client.HTTPConnection("127.0.0.1", dep.port, timeout=3600)
             hdr = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
@@ -1074,6 +1101,8 @@ class Handler(BaseHTTPRequestHandler):
             if raw:
                 hdr["Content-Length"] = str(len(raw))
             conn.request(method, path, body=raw if raw else None, headers=hdr)
+            if p0 in GENERATING:
+                threading.Thread(target=self._watch_client, args=(conn.sock, gone, done), daemon=True).start()
             resp = conn.getresponse()
             if rec:
                 rec.update(state="generating", http_status=resp.status, queue_s=round(time.time() - t0, 3))
@@ -1126,13 +1155,14 @@ class Handler(BaseHTTPRequestHandler):
                 rec.update(state="error" if resp.status >= 400 else "completed", output=out, reasoning=reason,
                            response="" if is_sse else body, usage=cap.usage, timings=cap.timings, error=err,
                            wallclock_s=round(time.time() - t0, 3), output_truncated=cap.n_out > CAPTURE_LIMIT)
-        except ClientGone:
-            if rec:
-                out, reason = cap.text()
-                rec.update(state="disconnected", output=out, reasoning=reason, wallclock_s=round(time.time() - t0, 3),
-                           error={"message": "client disconnected"})
+        except (ClientGone, OSError, http.client.HTTPException) as e:
             self.close_connection = True
-        except (OSError, http.client.HTTPException) as e:
+            if gone.is_set() or isinstance(e, ClientGone):
+                if rec:
+                    out, reason = cap.text()
+                    rec.update(state="disconnected", output=out, reasoning=reason, wallclock_s=round(time.time() - t0, 3),
+                               error={"message": "client disconnected"})
+                return
             restarting = dep.state != "ready"
             code = 503 if restarting else 502
             msg = f"engine {dep.id} {'restarted' if restarting else 'failed'} during the request ({type(e).__name__}); retry"
@@ -1151,8 +1181,8 @@ class Handler(BaseHTTPRequestHandler):
                               {"Retry-After": "15"} if restarting else None)
                 except OSError:
                     pass
-            self.close_connection = True
         finally:
+            done.set()
             dep.inflight -= 1
             if p0 in GENERATING:
                 LAST_ACTIVITY[0] = time.time()
