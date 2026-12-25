@@ -31,7 +31,7 @@
   "env": {
     "PE_MMPROJ_DEV": "CUDA1"
   },
-  "perf": "28.8k prompt 415-421 tok/s; 1024-token batch 470-497 tok/s at the start, 262-269 at 128k, 191 at 248k; decode 44-45 tok/s for 1 agent, 94-95 for 4",
+  "perf": "30k prompt about 425 tok/s; writing about 46 tok/s for 1 request, 97 for 4",
   "options": [
     {
       "env": "PE_ATTN_FP16",
@@ -41,7 +41,7 @@
       "recommended": "0",
       "experimental": true,
       "description": "Uses faster, rougher 16-bit math in the attention step.",
-      "effect": "With very long contexts: boosts decode by about 10-17% and prefill by about 4%. Little gain on short ones",
+      "effect": "Only for very long contexts: at 100,000 tokens, decode about 5% faster, but prefill about 5% slower (measured on two cards). No gain on short ones",
       "quality": "Very minor loss in accuracy"
     },
     {

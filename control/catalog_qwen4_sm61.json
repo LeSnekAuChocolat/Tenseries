@@ -35,7 +35,7 @@
     ]
   },
   "env": {},
-  "perf": "30k prompt about 1590 tok/s; writing about 90 tok/s for 1 request with a short prompt, 83 after 30k tokens, 165 for 4 requests",
+  "perf": "30k prompt about 1600 tok/s; writing about 94 tok/s for 1 request with a short prompt, 86 after 30k tokens, 177 for 4 requests",
   "options": [
     {
       "env": "PE_SLOT_CTX",

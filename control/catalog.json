@@ -73,7 +73,7 @@
       "env": {
         "PE_MMPROJ_DEV": "CUDA0"
       },
-      "perf": "34k prompt 199 tok/s (259 with PE_ACT8); decode 24-25 tok/s for 1 agent, 52 tok/s for 4",
+      "perf": "35k prompt about 200 tok/s; writing about 26 tok/s for 1 request, 52 for 4",
       "options": [
         {
           "env": "PE_ACT8",

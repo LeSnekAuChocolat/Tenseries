@@ -14,7 +14,7 @@ You get:
 
 - a server on your own computer that works with apps made for the OpenAI or Anthropic API
 - several requests at the same time, and long contexts
-- agents that share a long system prompt: with Muse Glimmer on two cards, the shared part is read only once
+- with Muse Glimmer, several agents with the same long system prompt: the shared part is read only once. On two cards this also works after one of them has gone on with a long conversation; on one card, one of the conversations must still be short (up to about 1,000 tokens after the shared part)
 - image input (Qwen4 and Muse Glimmer)
 - a monitor page in the browser that shows the cards, the speed and every request
 
@@ -118,14 +118,16 @@ To use it from another computer, run `tenseries setup` again and answer yes to t
 
 Our own measurements, in tokens per second. "Reading" is the processing of your prompt, "writing" is the answer. They depend on the length of the context and on the temperature of the card.
 
-| Cards and model | Reading | Writing, 1 request | Writing, 4 requests together |
-| --- | --- | --- | --- |
-| P6000, Qwen4 35B-A3B | about 1600 (30,000-token prompt) | about 92 with a short prompt, about 85 after 30,000 tokens | about 170 |
-| P6000, Cascade 3 30B-A3B | about 1660 (10,000-token prompt), about 1340 (32,000) | about 107 with a short prompt, about 84 after 32,000 tokens | about 230 |
-| GP100 + P100, Muse Glimmer 1.5 30B | about 440 (6,400-token prompt), about 420 (29,000) | about 45 | about 95 |
-| P6000, Muse Glimmer 1.5 30B | about 200 (34,000-token prompt) | about 25 | about 52 |
-| One P100 16 GB, Muse Glimmer 1.5 30B | about 220 (8,000-token prompt) | about 30 | about 59 |
-| P6000 limited to 10.5 GB (stands in for a 1080 Ti), Muse Glimmer 1.5 30B | about 220 (8,000-token prompt) | 21 to 25 | not possible, 3 at most |
+| Cards and model | Reading | Writing, 1 request | Writing, 3 requests together | Writing, 4 requests together |
+| --- | --- | --- | --- | --- |
+| P6000, Qwen4 35B-A3B | about 1600 (30,000-token prompt) | about 94 with a short prompt, about 86 after 30,000 tokens | about 152 | about 177 |
+| P6000, Cascade 3 30B-A3B | about 1760 (10,000-token prompt), about 1330 (32,000) | about 110 with a short prompt, about 92 after 32,000 tokens | about 216 | about 252 |
+| GP100 + P100, Muse Glimmer 1.5 30B | about 445 (6,400-token prompt), about 425 (30,000) | about 46 | about 87 | about 97 |
+| P6000, Muse Glimmer 1.5 30B | about 200 (35,000-token prompt) | about 26 | about 49 | about 52 |
+| One P100 16 GB, Muse Glimmer 1.5 30B | about 240 (8,000-token prompt) | about 31 | about 54 | about 57 |
+| P6000 limited to 10.5 GB (stands in for a 1080 Ti), Muse Glimmer 1.5 30B | about 220 (8,000-token prompt) | about 26 with a short prompt, about 20 after 8,000 tokens | about 27 | not possible, 3 at most |
+
+**Several agents with the same long system prompt (Muse Glimmer):** with about 8,900 shared tokens on two cards, the second agent starts to answer after 0.3 seconds instead of 20, even if the first one has gone on with a long conversation. On one P100 it is 0.4 instead of 41 seconds, but only while one of the conversations is still short.
 
 With long contexts the smaller cards get slower, because more of the context is in RAM. On cards below 14 GB, images are processed by the CPU: one request with an image took about 52 seconds (on my Xeon E5-2680 v3) instead of 12 on the GPU.
 
@@ -138,7 +140,7 @@ The numbers above are with the exact settings, which are the default. If you can
 | Setting | Cards | What it brings |
 | --- | --- | --- |
 | 8-bit activations in prompt processing | P6000, P40, 1080 Ti | reads prompts faster: 2030 instead of 1630 tokens per second with Qwen4 (30,000-token prompt), 300 instead of 220 with Muse Glimmer (5,200 tokens). Writing speed stays the same |
-| fp16 attention | P100, GP100 | with very long contexts, writes about 10 to 17% faster and reads about 4% faster. Little gain with short ones |
+| fp16 attention | P100, GP100 | only for very long contexts: with 100,000 tokens on two cards, writes about 5% faster (36 instead of 34.5 tokens per second), but reads about 5% slower. No gain with short ones |
 
 We have only checked the accuracy with short tests, so try them with your own work. Both can be switched off again at any time.
 
@@ -148,23 +150,23 @@ Tokens per second, higher is better. Same cards, same model files, same prompts.
 
 | Cards and model | Test | llama.cpp | llama.cpp with Pascal patches | Tenseries |
 | --- | --- | --- | --- | --- |
-| P6000, Qwen4 | reading 30,000 tokens | 783 | 561 | **1632** |
-| | writing after that prompt | 40 | 46 | **87** |
-| | writing, 1 request | 51 | 55 | **92** |
-| | writing, 4 requests together | 106 | 111 | **169** |
-| P6000, Cascade 3 | reading 8,192 tokens | 1594 | 1549 | **1781** |
-| | writing, 1 request | 83 | 80 | **107** |
-| P6000, Muse Glimmer | reading 5,200 tokens | **250** | 249 | 221 |
-| | writing, 1 request | 15.4 | 16.6 | **25** |
-| | writing, 4 requests together | 36 | 36 | **51** |
-| GP100 + P100, Muse Glimmer | reading 5,200 tokens | 335 | 334 | **444** |
+| P6000, Qwen4 | reading 30,000 tokens | 783 | 561 | **1626** |
+| | writing after that prompt | 40 | 46 | **86** |
+| | writing, 1 request | 51 | 55 | **94** |
+| | writing, 4 requests together | 106 | 111 | **177** |
+| P6000, Cascade 3 | reading 8,192 tokens | 1594 | 1549 | **1838** |
+| | writing, 1 request | 83 | 80 | **110** |
+| P6000, Muse Glimmer | reading 5,200 tokens | **250** | 249 | 220 |
+| | writing, 1 request | 15.4 | 16.6 | **26** |
+| | writing, 4 requests together | 36 | 36 | **52** |
+| GP100 + P100, Muse Glimmer | reading 5,200 tokens | 335 | 334 | **477** |
 | | writing, 1 request | 21 | 26 | **46** |
 | | writing, 4 requests together | 48 | 51 | **97** |
-| One P100, Muse Glimmer | reading 5,200 tokens | 184 | 184 | **239** |
-| | writing, 1 request | 12.7 | 17.7 | **30** |
-| | writing, 4 requests together | 29 | 32 | **59** |
+| One P100, Muse Glimmer | reading 5,200 tokens | 184 | 184 | **242** |
+| | writing, 1 request | 12.7 | 17.7 | **31** |
+| | writing, 4 requests together | 29 | 32 | **57** |
 
-How it was measured (December 2026): unmodified llama.cpp b13604 with all layers on the card, flash attention, a context of 65,536 tokens and, on two cards, the tensor split. The patches are [llama-cpp-p100-patches](https://github.com/shinbunbun/llama-cpp-p100-patches) by shinbunbun: version 1.1.0 for Qwen4, and our own port to b13604 for Muse Glimmer and Cascade 3. No speculative decoding, no image encoder loaded. Cascade 3 was measured with `llama-bench` (batches of 2,048 tokens) and, for reading, with our engine without its HTTP server (batches of 4,096). Reading, and writing after a long prompt, are the best of two runs; for Qwen4 with the patches we used the settings that did best out of three. For Qwen4, the n-gram table was completely in memory for every program, and the card was cooled to 60 °C before each run. llama.cpp also runs on many other cards and with many other models; Tenseries does not.
+How it was measured (December 2026): unmodified llama.cpp b13604 with all layers on the card, flash attention, a context of 65,536 tokens and, on two cards, the tensor split. The patches are [llama-cpp-p100-patches](https://github.com/shinbunbun/llama-cpp-p100-patches) by shinbunbun: version 1.1.0 for Qwen4, and our own port to b13604 for Muse Glimmer and Cascade 3. No speculative decoding, no image encoder loaded. For Cascade 3, the llama.cpp numbers come from `llama-bench` (batches of 2,048 tokens), ours from the server. Our side was measured again with version 0.2.0. Reading, and writing after a long prompt, are the best of two runs; for Qwen4 with the patches we used the settings that did best out of three. For Qwen4, the n-gram table was completely in memory for every program, and the card was cooled to 60 °C before each run; our numbers for the other models started at 60 °C too. llama.cpp also runs on many other cards and with many other models; Tenseries does not.
 
 ## More
 

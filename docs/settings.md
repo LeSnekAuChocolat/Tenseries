@@ -12,11 +12,11 @@ Most settings are on the monitor page under "Settings". Each one has a short exp
 | Decode share | What happens when one request sends a long prompt while others are writing. Higher: the others slow down less, the new prompt takes longer. |
 | 8-bit activations | Reads prompts faster with slightly rougher math (P6000, P40, 1080 Ti). Off by default. |
 | Card memory for experts, in GB (Cascade 3) | Experimental. Keeps only a part of the model on the card and the rest in RAM (up to 16.5 GB). This frees card memory, but reading and writing get slower. Empty: everything on the card. |
-| fp16 attention | Faster with very long contexts, with slightly rougher math (P100, GP100). Off by default. |
+| fp16 attention | Writes a little faster with very long contexts, but reads a little slower, with slightly rougher math (P100, GP100). Off by default. |
 
 ## Cascade 3: let an idle P100 or GP100 help (experimental)
 
-If the computer also has a P100 or GP100, it can take over part of the work while Cascade 3 reads long prompts. In our test, a GP100 with Muse loaded on it made reading 26% faster with 60,000 tokens and 36% faster with 100,000. Prompts below about 6,000 tokens and writing stay the same.
+If the computer also has a P100 or GP100, it can take over part of the work while Cascade 3 reads long prompts. In our test, a GP100 with Muse Glimmer loaded on it made reading 26% faster with 60,000 tokens and 37% faster with 100,000. Prompts below about 6,000 tokens and writing stay the same.
 
 It is off by default. To switch it on, open `~/.config/tenseries/config.json`, add `"helpers": true` to the entry of Cascade 3 and run `tenseries restart`.
 

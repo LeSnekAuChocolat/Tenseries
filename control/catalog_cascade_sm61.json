@@ -34,7 +34,7 @@
     ]
   },
   "env": {},
-  "perf": "about 1660 tok/s reading (10,000-token prompt), 1340 at 32,000; writing about 107 tok/s with a short prompt, 84 after 32,000 tokens; 4 agents together about 230",
+  "perf": "about 1760 tok/s reading (10,000-token prompt), 1330 at 32,000; writing about 110 tok/s with a short prompt, 92 after 32,000 tokens; 4 agents together about 252",
   "options": [
     {
       "env": "PE_SLOT_CTX",
