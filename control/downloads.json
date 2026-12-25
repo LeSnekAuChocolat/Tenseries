@@ -6,9 +6,27 @@
       "revision": "5b8788d17dd22efd7ba0b78c05ac2d02ce35a121",
       "license": "Apache-2.0",
       "files": [
-        {"for": "path", "file": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf", "size": 15537914144, "sha256": "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033", "what": "model"},
-        {"for": "PE_NGRAM", "file": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", "size": 21760487616, "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e", "what": "n-gram table"},
-        {"for": "mmproj", "file": "mmproj-Qwen4-35B-A3B-BF16.gguf", "size": 902822048, "sha256": "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a", "what": "image encoder"}
+        {
+          "for": "path",
+          "file": "Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+          "size": 15537914144,
+          "sha256": "6c9edd5ee7913f23bb57160408b0f9c7acf9d92354b84dcaba7bdbc0a0e5b033",
+          "what": "model"
+        },
+        {
+          "for": "PE_NGRAM",
+          "file": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf",
+          "size": 21760487616,
+          "sha256": "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e",
+          "what": "n-gram table"
+        },
+        {
+          "for": "mmproj",
+          "file": "mmproj-Qwen4-35B-A3B-BF16.gguf",
+          "size": 902822048,
+          "sha256": "93d26db1c905ea7fe0635cd85ff7622c477b94dc5d6fbe3f9926a14ad123d69a",
+          "what": "image encoder"
+        }
       ]
     },
     "muse-glimmer-1.5-30b": {
@@ -16,8 +34,34 @@
       "revision": "910b6e20c9764098ef08b708df2e2be98a3c8394",
       "license": "Apache-2.0",
       "files": [
-        {"for": "path", "file": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf", "size": 12627774976, "sha256": "744d7b43e7b256047920671588dc3e6ad6fb23b99f5cc68e512cfc856c620762", "what": "model"},
-        {"for": "mmproj", "file": "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf", "size": 2055298080, "sha256": "8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107", "what": "image encoder"}
+        {
+          "for": "path",
+          "file": "Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS.gguf",
+          "size": 12627774976,
+          "sha256": "744d7b43e7b256047920671588dc3e6ad6fb23b99f5cc68e512cfc856c620762",
+          "what": "model"
+        },
+        {
+          "for": "mmproj",
+          "file": "mmproj-Muse-Glimmer-1.5-30B-Q8_0.gguf",
+          "size": 2055298080,
+          "sha256": "8934867026bc5c3a34ae42a2fc56b122c30c4e3e8c6724c3ec5ab598371dc107",
+          "what": "image encoder"
+        }
+      ]
+    },
+    "cascade-3-30b-a3b": {
+      "repo": "zephel01/Nemotron-Labs-Cascade-3-30B-A3B-GGUF",
+      "revision": "1d8b8a6f8e0bc9f261b815d1c2fb9c1789b17eb8",
+      "license": "OpenMDW-1.1",
+      "files": [
+        {
+          "for": "path",
+          "file": "Cascade-3-30B-A3B-E_IQ4_NL-R_Q8_0-18.9G.gguf",
+          "size": 18898099424,
+          "sha256": "5f967d848a00a6e44abcc5024efa2819b7a8d794affdebc490c6b1bffbc98a77",
+          "what": "model"
+        }
       ]
     }
   }

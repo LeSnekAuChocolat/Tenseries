@@ -27,10 +27,13 @@ Run `tenseries setup --have /folder/with/the/files`. They stay where they are. O
 **The Qwen4 file is called "00001-of-00002". Where is the second part?**
 The second part is the n-gram table, which has its own name (`...-ngram-Q8_0.gguf`). `tenseries setup` downloads both. Nothing is missing.
 
+**Cascade 3 does not accept images.**
+The model only reads text. Use Qwen4 or Muse Glimmer for images.
+
 ## Cards
 
 **A Tesla P40 or P6000 "reports less than 24 GB".**
-Error correction (ECC) is probably on and takes a part of the memory. Muse Glimmer still works, Qwen4 does not fit. Turn it off with `sudo nvidia-smi -i 0 -e 0` (use the number of your card instead of `0`), restart the computer and run `tenseries setup`. This command needs `sudo` because it changes a setting stored in the card.
+Error correction (ECC) is probably on and takes a part of the memory. Muse Glimmer still works, Qwen4 and Cascade 3 do not fit. Turn it off with `sudo nvidia-smi -i 0 -e 0` (use the number of your card instead of `0`), restart the computer and run `tenseries setup`. This command needs `sudo` because it changes a setting stored in the card.
 
 **"has too little memory".**
 The smallest model needs a card with about 10.5 GB (12 GB for the P100 kind). It cannot be spread over several small cards.

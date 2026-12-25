@@ -22,7 +22,7 @@ ok() { echo "ok    $1"; }; bad() { echo "FAIL  $1"; [ -f "$W/out" ] && tail -20 
 has() { grep -qF -- "$1" "$W/out" || bad "expected: $1"; }
 ex() { set +e; "$@" > "$W/out" 2>&1 < /dev/null; RC=$?; set -e; }       # run, keep output and exit code
 mkdir -p "$HOME" "$W/fake" "$W/$N/bin"; cp "$U/tests/fake/nvidia-smi" "$W/fake/"
-cp -r "$U"/{tenseries,VERSION,control} "$W/$N/"; for b in pe-muse-sm61 pe-muse-sm60 pe-muse-tp pe-qwen4-sm61; do      # the wrapper lets the stand-in show up under its own name, like a real engine
+cp -r "$U"/{tenseries,VERSION,control} "$W/$N/"; for b in pe-muse-sm61 pe-muse-sm60 pe-muse-tp pe-qwen4-sm61 pe-cascade-sm61; do      # the wrapper lets the stand-in show up under its own name, like a real engine
   cp "$U/tests/fake/engine" "$W/$N/bin/$b.py"; printf '#!/bin/bash\nexec -a "$0" "$(command -v python3)" "$0.py" "$@"\n' > "$W/$N/bin/$b"; chmod +x "$W/$N/bin/$b"; done
 # tiny model files, same names and folders as the real ones
 python3 - "$W" "$N" <<'PY'
@@ -88,15 +88,18 @@ if [ $PART = models ]; then
 ex "$TS" setup --yes --port $PORT --model qwen4-35b-a3b --no-start; [ $RC = 0 ] || bad setup; K="$("$TS" key)"
 ex "$TS" setup --yes --model muse-glimmer-1.5-30b; [ $RC = 0 ] || bad "switch model"; ask "$K" muse-glimmer > "$W/out"; has "hello from muse"; ok "switch to the other model, same key and port"
 rm -rf "$HOME/.local/share/tenseries/models"; mkdir "$W/mine"; find "$W/www" -name '*.gguf' -exec cp {} "$W/mine/" \;
+MINE="$(cd "$W/mine" && sha256sum *)"
 ex "$TS" setup --yes --no-download; [ $RC != 0 ] || bad "missing files accepted"; has "model files are missing"; ok "no download when told so"
 ex "$TS" setup --yes --have "$W/mine"; [ $RC = 0 ] || bad "own files"; has "using $W/mine"; ok "model files from another folder"
 ex "$TS" uninstall --yes --models; has "was removed"; [ ! -e "$TS" ] && [ ! -e "$HOME/.config/tenseries" ] && [ ! -e "$HOME/.local/share/tenseries" ] || bad "files left"
-[ "$(ls "$W/mine" | wc -l)" = 5 ] || bad "own model files deleted"; ! curl -s -m 3 "$url/health" >/dev/null || bad "still running"; ok "uninstall leaves nothing, own model files stay"; fi
+[ -n "$MINE" ] && [ "$(cd "$W/mine" && sha256sum *)" = "$MINE" ] || bad "own model files deleted"; ! curl -s -m 3 "$url/health" >/dev/null || bad "still running"; ok "uninstall leaves nothing, own model files stay"; fi
 if [ $PART = cards ]; then
 FAKE_GPUS="Quadro P6000|6.1|24576|700" ex sh "$U/install.sh" --yes --port $PORT; [ $RC = 0 ] || bad "desktop on the card"; has "set to 598,016 tokens"; ok "less context memory when the desktop uses the card"
 CFG="$HOME/.config/tenseries/config.json"
 layout() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["deployments"]; got=sorted((x["backend"],x["gpus"],x["options"].get("PE_MMPROJ_CPU")) for x in d); assert got==json.loads(sys.argv[2]) or [list(g) for g in got]==json.loads(sys.argv[2]), got' "$CFG" "$1" || bad "card layout"; }
 FAKE_GPUS="Quadro P6000|6.1|24576|23000" ex "$TS" setup --yes --model qwen4-35b-a3b --no-start; [ $RC = 0 ] || bad "same settings kept"; ok "settings of an existing setup are kept"
+FAKE_GPUS="Quadro P6000|6.1|24576|5" ex "$TS" setup --yes --model cascade-3-30b-a3b; [ $RC = 0 ] || bad "Cascade"; has "Ready."; layout '[["cascade_sm61",[0],null]]'; ok "P6000: Cascade 3"
+FAKE_GPUS="GeForce GTX 1080 Ti|6.1|11264|5" ex "$TS" setup --yes --model cascade-3-30b-a3b; [ $RC != 0 ] || bad "Cascade on 11 GB"; has "does not run on these cards"; ok "1080 Ti: Cascade 3 refused"
 FAKE_GPUS="GeForce GTX 1080 Ti|6.1|11264|900" ex "$TS" setup --yes; [ $RC = 0 ] || bad "1080 Ti"; has "more slowly"; layout '[["muse_sm61",[0],"1"]]'; ok "1080 Ti: Muse, image encoder on the CPU, note about the desktop"
 FAKE_GPUS="Tesla P100-PCIE-16GB|6.0|16384|5" ex "$TS" setup --yes; [ $RC = 0 ] || bad "one P100"; layout '[["muse_sm60",[0],"0"]]'; ok "one P100: Muse"
 "$TS" uninstall --yes --models > /dev/null

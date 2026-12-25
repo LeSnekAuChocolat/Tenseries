@@ -26,6 +26,17 @@
         "PE_NGRAM": "{models}/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS/Qwen4-35B-A3B-ngram-Q8_0.gguf"
       },
       "ram_gb": 6
+    },
+    {
+      "id": "cascade-3-30b-a3b",
+      "name": "Nemotron Cascade 3 30B-A3B (IQ4_NL)",
+      "path": "{models}/Nemotron-Cascade-3-30B-A3B-IQ4_NL/Cascade-3-30B-A3B-E_IQ4_NL-R_Q8_0-18.9G.gguf",
+      "aliases": [
+        "cascade-3-30b-a3b",
+        "cascade"
+      ],
+      "arch": "MoE 30B / 3B active, Mamba-2 and attention",
+      "ram_gb": 4
     }
   ],
   "backends": [
@@ -194,7 +205,8 @@
     "_comment": "per compute capability: backends in order of preference (first = recommended default for this machine)",
     "6.1": [
       "qwen4_sm61",
-      "muse_sm61"
+      "muse_sm61",
+      "cascade_sm61"
     ],
     "6.0": [
       "muse_tp",

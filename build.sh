@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MPL-2.0
-# Builds the engines into bin/.   ./build.sh [muse_sm61] [muse_sm60] [muse_tp] [qwen4_sm61]     (default: all)
+# Builds the engines into bin/.   ./build.sh [muse_sm61] [muse_sm60] [muse_tp] [qwen4_sm61] [cascade_sm61]     (default: all)
 # Uses the tools fetched by scripts/toolchain.sh (run automatically; nothing is installed on the system, no root needed).
 # env: TOOLCHAIN=folder (default .toolchain)   JOBS=number of parallel jobs (default: all cores, at most one per 2 GB of memory)
 set -euo pipefail
@@ -57,10 +57,11 @@ engine() {   # STEP NAME
   muse_sm60)  set -- "$1" muse_sm60 60 backends/muse_sm60/m1.cu common/server.cpp "$K" -DPE_NO_MAIN pe-muse-sm60 ;;
   muse_tp)    set -- "$1" muse_tp 60 backends/muse_tp/tp.cu common/server.cpp "$K" -DPE_NO_MAIN pe-muse-tp ;;
   qwen4_sm61) set -- "$1" qwen4_sm61 61 backends/qwen4_sm61/engine_qwen4.cu backends/qwen4_sm61/server.cpp "" "" pe-qwen4-sm61 ;;
+  cascade_sm61) set -- "$1" cascade_sm61 61 backends/cascade_sm61/engine_cascade.cu backends/cascade_sm61/server.cpp "$K" "" pe-cascade-sm61 ;;
   *) echo "unknown engine: $2"; return 1 ;; esac
   if [ "$1" = compile ]; then compile "${@:2:6}"; else link "$2" "$6" "$8"; fi; }
 
-[ $# -gt 0 ] || set -- muse_sm61 muse_sm60 muse_tp qwen4_sm61
+[ $# -gt 0 ] || set -- muse_sm61 muse_sm60 muse_tp qwen4_sm61 cascade_sm61
 build_llama & W=$!
 R=0; for b in "$@"; do engine compile "$b" || R=1; done
 wait $W || R=1; [ $R = 0 ] || exit 1

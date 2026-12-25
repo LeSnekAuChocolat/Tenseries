@@ -17,6 +17,7 @@ backends/
   muse_sm60/            Muse on one sm_60 card
   muse_sm61/            Muse on one sm_61 card (P6000, P40, 1080 Ti), 8-bit and 16-bit integer matrix products
   qwen4_sm61/           Qwen4 on one sm_61 card
+  cascade_sm61/         Cascade 3 on one sm_61 card (Mamba-2, attention and MoE layers)
 ```
 
 `sm_60` and `sm_61` are the two kinds of Pascal chips. The P100 kind (sm_60) is fast at 16-bit floats, all others (sm_61) are fast at 8-bit integers. Each engine is written for one kind.
@@ -35,6 +36,7 @@ An engine is a program in `bin/`:
 
 - `pe-muse-tp`, `pe-muse-sm60`, `pe-muse-sm61`: `MODEL PORT POOL_TOKENS [MMPROJ]`
 - `pe-qwen4-sm61`: `MODEL PORT POOL_TOKENS SLOTS [MMPROJ]`, with the n-gram file in the variable `PE_NGRAM`
+- `pe-cascade-sm61`: `MODEL PORT POOL_TOKENS SLOTS`
 
 Options are environment variables, listed in the catalog. `GET /health` reports the state. SIGTERM ends the engine.
 

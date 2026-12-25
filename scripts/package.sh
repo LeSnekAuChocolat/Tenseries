@@ -5,7 +5,7 @@
 set -euo pipefail
 U="$(cd "$(dirname "$0")/.." && pwd)"; T="${TOOLCHAIN:-$U/.toolchain}"; D="$U/dist"; N=tenseries-linux-x86_64
 rm -rf "$D"; mkdir -p "$D/$N/bin" "$D/$N/lib" "$D/$N/control"; cd "$U"
-for b in pe-muse-sm61 pe-muse-sm60 pe-muse-tp pe-qwen4-sm61; do [ -x bin/$b ] || { echo "bin/$b is missing, run ./build.sh"; exit 1; }; strip -o "$D/$N/bin/$b" bin/$b; done
+for b in pe-muse-sm61 pe-muse-sm60 pe-muse-tp pe-qwen4-sm61 pe-cascade-sm61; do [ -x bin/$b ] || { echo "bin/$b is missing, run ./build.sh"; exit 1; }; strip -o "$D/$N/bin/$b" bin/$b; done
 # file names from the compiler must not reveal who built it: build in a neutral folder such as /tmp/tenseries-build
 if grep -lE "$HOME|/home/[a-z]" "$D/$N"/bin/*; then echo "these programs contain a path of a home folder; build in a neutral folder"; exit 1; fi
 for l in libcublas.so.12 libcublasLt.so.12; do cp -L "$T/cuda/lib/$l" "$D/$N/lib/$l"; done       # unmodified, as the CUDA EULA asks

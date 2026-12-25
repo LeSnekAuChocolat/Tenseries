@@ -1,0 +1,117 @@
+{
+  "id": "cascade_sm61",
+  "name": "Cascade 3, single sm_61 card (DP4A / int16 GEMM)",
+  "binary": "pe-cascade-sm61",
+  "models": [
+    "cascade-3-30b-a3b"
+  ],
+  "cc": "6.1",
+  "gpu_count": 1,
+  "min_vram_mb": 24000,
+  "memory_max": "26G",
+  "params": [
+    "pool_tokens",
+    "slots"
+  ],
+  "argv": [
+    "{model}",
+    "{port}",
+    "{pool_tokens}",
+    "{slots}"
+  ],
+  "defaults": {
+    "pool_tokens": 400000,
+    "slots": 4
+  },
+  "limits": {
+    "pool_tokens": [
+      16384,
+      800000
+    ],
+    "slots": [
+      1,
+      4
+    ]
+  },
+  "env": {},
+  "perf": "about 1660 tok/s reading (10,000-token prompt), 1340 at 32,000; writing about 107 tok/s with a short prompt, 84 after 32,000 tokens; 4 agents together about 230",
+  "options": [
+    {
+      "env": "PE_SLOT_CTX",
+      "label": "Max context of one request",
+      "type": "number",
+      "default": "",
+      "recommended": "",
+      "experimental": false,
+      "description": "Longest context one agent may use.",
+      "effect": "No speed change",
+      "quality": "No loss",
+      "min": 4096,
+      "max": 800000,
+      "unit": "tokens",
+      "empty": "no limit, one agent may use the whole pool",
+      "change": "Lower: one agent cannot take the memory from the others, but longer requests are refused. Example: 150000 = about 150K tokens per agent."
+    },
+    {
+      "env": "PE_ACT8",
+      "label": "8-bit activations in prompt processing",
+      "type": "bool",
+      "default": "0",
+      "recommended": "0",
+      "experimental": true,
+      "description": "Uses rougher 8-bit math while reading prompts.",
+      "effect": "Boosts prefill by about 30% (2142 vs 1650 tok/s, 8000-token prompt, engine only); decode unchanged",
+      "quality": "Probably a very minor loss in accuracy (not measured)"
+    },
+    {
+      "env": "PE_DECODE_SHARE",
+      "label": "Decode share while a prompt is processed",
+      "type": "number",
+      "default": "0.35",
+      "recommended": "0.35",
+      "experimental": false,
+      "min": 0.05,
+      "max": 0.9,
+      "description": "How the card's time is split when one agent sends a prompt while others are writing.",
+      "effect": "Moves speed between decode and prefill; no change when only one of them runs",
+      "quality": "No loss",
+      "change": "Higher: agents that are writing slow down less, new prompts take longer. Lower: the other way round. Example: 0.2 gives writing agents about 20% of the time, so a prompt runs at about 80% of full speed."
+    },
+    {
+      "env": "PE_SHARED_BATCH",
+      "label": "Prompt batch while others generate",
+      "type": "number",
+      "default": "2048",
+      "recommended": "2048",
+      "experimental": true,
+      "min": 256,
+      "max": 4096,
+      "description": "How much of a prompt is read in one go while other agents are writing.",
+      "effect": "Smoother decode or faster prefill, depending on the direction",
+      "quality": "No loss",
+      "unit": "tokens",
+      "change": "Lower: writing agents pause more briefly, but prompts are read more slowly. Higher: the other way round. Example: 2048 means pauses of about 1.3 seconds."
+    },
+    {
+      "env": "PE_EXPERT_GB",
+      "label": "Card memory for experts",
+      "type": "number",
+      "default": "",
+      "recommended": "",
+      "experimental": true,
+      "min": 4,
+      "max": 24,
+      "unit": "GB",
+      "description": "How much video memory holds expert weights; the other experts stay in pinned RAM and are fetched when used.",
+      "effect": "Empty: all experts on the card (fastest). Lower values free video memory but make prompts and decode slower",
+      "quality": "No loss",
+      "empty": "all experts on the card",
+      "change": "Lower: frees video memory (for a smaller card or a longer context), but uses up to about 16.5 GB of pinned RAM and is slower. Tested with 8.8 GB."
+    }
+  ],
+  "param_help": {
+    "pool_tokens": "Context memory shared by all agents. Lower: frees video memory, but fewer old conversations stay cached and more prompts are read again. 100,000 tokens take about 0.6 GB.",
+    "slots": "Agents served at the same time. Lower: fewer agents in parallel, the others wait in the queue."
+  },
+  "pool_mib_per_4096": 24
+}

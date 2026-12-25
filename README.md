@@ -8,7 +8,7 @@ You get:
 
 - a server on your own computer that works with apps made for the OpenAI or Anthropic API
 - several requests at the same time, and long contexts
-- image input
+- image input (Qwen4 and Muse Glimmer)
 - a monitor page in the browser that shows the cards, the speed and every request
 
 It is an early version. Currently Linux only, but a Windows release is also planned if enough people ask for it.
@@ -17,7 +17,7 @@ It is an early version. Currently Linux only, but a Windows release is also plan
 
 | Cards | Models | State |
 | --- | --- | --- |
-| Quadro P6000 (24 GB) | Qwen4 35B-A3B, or Muse Glimmer 1.5 30B | tested |
+| Quadro P6000 (24 GB) | Qwen4 35B-A3B, Muse Glimmer 1.5 30B, or Nemotron Cascade 3 30B-A3B (new, text only) | tested |
 | Two 16 GB cards of the P100 kind: Tesla P100 16 GB, Quadro GP100 | Muse Glimmer 1.5 30B, split over both cards | tested with one GP100 and one P100 |
 | One Tesla P100 16 GB or Quadro GP100 | Muse Glimmer 1.5 30B | tested |
 | Tesla P100 12 GB | Muse Glimmer 1.5 30B | tested only on a 16 GB P100 limited to 12 GB |
@@ -37,7 +37,7 @@ With more cards you can run one model on each group at the same time. On the sma
 - the NVIDIA driver, version 525 to 580 (580 is the last series for Pascal cards)
 - enough memory (RAM), see the table below
 - for Tesla cards: real cooling. They have no fan of their own, and the airflow of a normal case is **not** enough. They need an air duct with fans that push air straight through the card. My own setup is a 3D-printed duct with two 40 mm Delta fans (6000 rpm)
-- free disk space: about 40 GB for Qwen4, about 17 GB for Muse Glimmer
+- free disk space: about 40 GB for Qwen4, about 17 GB for Muse Glimmer, about 19 GB for Cascade 3
 
 No need for CUDA, a compiler or Docker.
 
@@ -47,6 +47,7 @@ No need for CUDA, a compiler or Docker.
 | --- | --- | --- | --- |
 | Muse Glimmer on a 24 GB card or on two 16 GB cards | 16 GB | 16 GB | everything fits on the cards |
 | Muse Glimmer on a single P100, GP100 or 1080 Ti | 16 GB | 32 GB | context that does not fit on the card goes to RAM, up to 8 GB |
+| Cascade 3 | 16 GB, not tried | 32 GB | everything fits on the card; the RAM helps to load the 19 GB file faster |
 | Qwen4 | 16 GB, but slower | 32 GB | its 22 GB table should fit into free memory; what does not fit is read from the disk |
 | Both at the same time | 32 GB, but slower | 48 GB, or 64 GB if Muse runs on a single small card | the needs of both add up |
 
@@ -87,7 +88,7 @@ In apps that support the OpenAI API ("OpenAI compatible", "custom endpoint"), en
 | --- | --- |
 | Address (base URL) | `http://127.0.0.1:18100/v1` |
 | API key | the output of `tenseries key` |
-| Model | `qwen4-35b-a3b` or `muse-glimmer-1.5-30b` |
+| Model | `qwen4-35b-a3b`, `muse-glimmer-1.5-30b` or `cascade-3-30b-a3b` |
 
 Apps for the Anthropic API use the address `http://127.0.0.1:18100` without `/v1`, and the same key.
 
@@ -113,6 +114,7 @@ Our own measurements, in tokens per second. "Reading" is the processing of your 
 | Cards and model | Reading | Writing, 1 request | Writing, 4 requests together |
 | --- | --- | --- | --- |
 | P6000, Qwen4 35B-A3B | about 1600 (30,000-token prompt) | about 92 with a short prompt, about 85 after 30,000 tokens | about 170 |
+| P6000, Cascade 3 30B-A3B | about 1660 (10,000-token prompt), about 1340 (32,000) | about 107 with a short prompt, about 84 after 32,000 tokens | about 230 |
 | GP100 + P100, Muse Glimmer 1.5 30B | about 440 (6,400-token prompt), about 420 (29,000) | about 45 | about 95 |
 | P6000, Muse Glimmer 1.5 30B | about 200 (34,000-token prompt) | about 25 | about 52 |
 | One P100 16 GB, Muse Glimmer 1.5 30B | about 220 (8,000-token prompt) | about 30 | about 59 |
@@ -143,6 +145,8 @@ Tokens per second, higher is better. Same cards, same model files, same prompts.
 | | writing after that prompt | 40 | 46 | **87** |
 | | writing, 1 request | 51 | 55 | **92** |
 | | writing, 4 requests together | 106 | 111 | **169** |
+| P6000, Cascade 3 | reading 8,192 tokens | 1594 | 1549 | **1781** |
+| | writing, 1 request | 83 | 80 | **107** |
 | P6000, Muse Glimmer | reading 5,200 tokens | **250** | 249 | 221 |
 | | writing, 1 request | 15.4 | 16.6 | **25** |
 | | writing, 4 requests together | 36 | 36 | **51** |
@@ -153,7 +157,7 @@ Tokens per second, higher is better. Same cards, same model files, same prompts.
 | | writing, 1 request | 12.7 | 17.7 | **30** |
 | | writing, 4 requests together | 29 | 32 | **59** |
 
-How it was measured (December 2026): unmodified llama.cpp b13604 with all layers on the card, flash attention, a context of 65,536 tokens and, on two cards, the tensor split. The patches are [llama-cpp-p100-patches](https://github.com/shinbunbun/llama-cpp-p100-patches) by shinbunbun: version 1.1.0 for Qwen4, and our own port to b13604 for Muse Glimmer. No speculative decoding, no image encoder loaded. Reading, and writing after a long prompt, are the best of two runs; for Qwen4 with the patches we used the settings that did best out of three. For Qwen4, the n-gram table was completely in memory for every program, and the card was cooled to 60 °C before each run. llama.cpp also runs on many other cards and with many other models; Tenseries does not.
+How it was measured (December 2026): unmodified llama.cpp b13604 with all layers on the card, flash attention, a context of 65,536 tokens and, on two cards, the tensor split. The patches are [llama-cpp-p100-patches](https://github.com/shinbunbun/llama-cpp-p100-patches) by shinbunbun: version 1.1.0 for Qwen4, and our own port to b13604 for Muse Glimmer and Cascade 3. No speculative decoding, no image encoder loaded. Cascade 3 was measured with `llama-bench` (batches of 2,048 tokens) and, for reading, with our engine without its HTTP server (batches of 4,096). Reading, and writing after a long prompt, are the best of two runs; for Qwen4 with the patches we used the settings that did best out of three. For Qwen4, the n-gram table was completely in memory for every program, and the card was cooled to 60 °C before each run. llama.cpp also runs on many other cards and with many other models; Tenseries does not.
 
 ## More
 
@@ -172,4 +176,4 @@ Tenseries is open source under the [Mozilla Public License 2.0](LICENSE) (MPL 2.
 
 This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. This notice applies to all files in this repository. The source code of the prebuilt release is at https://github.com/LeSnekAuChocolat/Tenseries.
 
-Parts by others and their licences are listed in [THIRD_PARTY.md](THIRD_PARTY.md). The models are not part of this project; each has its own licence (both are Apache-2.0).
+Parts by others and their licences are listed in [THIRD_PARTY.md](THIRD_PARTY.md). The models are not part of this project; each has its own licence (Qwen4 and Muse Glimmer: Apache-2.0, Cascade 3: OpenMDW-1.1).
