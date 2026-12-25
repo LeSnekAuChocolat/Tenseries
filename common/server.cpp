@@ -11,6 +11,8 @@
 // cached tokens share the longest prefix; SWA layers are restored from the slot's end-of-prompt checkpoint when needed.
 // Auth: env PE_API_KEY (Bearer or x-api-key), as llama-server's --api-key; /health and /models stay public.
 // usage: pe-server MODEL [PORT=18094] [CTX=32768] [MMPROJ]
+#include "lookup.h"
+#include "readstat.h"
 #include "engine_api.h"
 #include "cpu.h"
 #include "live.h"
@@ -108,13 +110,27 @@ static llama_token sample_gs(common_sampler* gs, const float* v, const int* t, i
 }
 
 // ---------------------------------------------------------------- scheduler
+// restore points: with them a prompt can continue at earlier positions than the rings of the sliding-window layers reach back, e.g. a new agent after the shared
+// system prompt and tools. Taken after the first message, before the last one, every 16K tokens, and where two prompts were seen to part. Never changed, shared between slots
+// Their memory is used again: pinning 78 MB takes ten times as long as filling it. Up to SPARE unused blocks are kept. Scheduler thread only
+struct PointMem { enum { SPARE = 4 }; std::vector<void*> spare; size_t n = 0;   // n: blocks that exist, in use or spare
+    void* get(size_t most, bool room) { if (!spare.empty()) { void* d = spare.back(); spare.pop_back(); return d; } if (n >= most || !room) return nullptr; void* d = pe::snap_alloc(); if (d) n++; return d; }
+    void put(void* d) { if (spare.size() < SPARE) spare.push_back(d); else { pe::snap_free(d); n--; } } };
+static PointMem& point_mem() { static PointMem* m = new PointMem; return *m; }   // never destroyed: points may outlive static objects at exit
+struct Point { int pos = 0, lo = 0; void* d = nullptr; int64_t used = 0; ~Point() { if (d) point_mem().put(d); } };
+static ReadStat g_read;
+static const bool g_lookstat = getenv("PE_LOOKUP_STAT") && atoi(getenv("PE_LOOKUP_STAT"));   // count what lookup drafts would bring (lookup.h)
 struct Slot {
+    std::shared_ptr<LookupStat> look;
+    std::vector<std::shared_ptr<Point>> pts;   // positions <= cache.size()
+    std::vector<int> marks;       // positions of this prompt where a restore point is taken
     std::shared_ptr<Request> r;
     server_tokens cache;          // tokens whose K/V are in this slot (prompt + generated, without the last sampled token)
     int ck_pos = -1;              // tokens covered by the SWA checkpoint (end of the last prompt), -1 = none
     int ring_lo = 0;              // lowest position whose SWA ring entry is known valid (copied rings: the source's range)
     int ck_lo = 0;                // the same for the checkpoint
     int done = 0;                 // prefill progress (prompt tokens processed)
+    int np = 0;                   // length of the latest prompt
     bool gen = false;             // generating (prefill finished)
     llama_token last = 0;
     common_sampler* gs = nullptr;
@@ -133,26 +149,75 @@ static void finish(Slot& s, bool limit) {
     { std::lock_guard<std::mutex> lk(r.mu); r.limit = limit; r.done = true; if (s.gen) r.stats.update_gen_last(); }
     r.cv.notify_all();
     if (s.gs) { common_sampler_free(s.gs); s.gs = nullptr; }
+    if (s.look && s.look->tokens) { auto& l = *s.look; std::string o; for (int c = 0; c < 6; c++) o += " " + std::to_string(l.right[c]) + "/" + std::to_string(l.n[c]);
+        fprintf(stderr, "lookup: %ld tokens; right/seen by match length none, 3, 4-5, 6-8, 9-19, 20+:%s; steps with 1, 2, 3, 4 columns: %ld %ld %ld %ld\n", l.tokens, o.c_str(), l.steps[1], l.steps[2], l.steps[3], l.steps[4]); }
+    s.look.reset();
     std::lock_guard<std::mutex> lk(g_slots_mu);
     s.r.reset(); s.gen = false; s.last_use = ggml_time_us();
 }
 static void push_tok(Slot& s, llama_token t) {
+    if (s.look) s.look->feed(t);
     { std::lock_guard<std::mutex> lk(s.r->mu); s.r->toks.push_back(t); s.r->stats.n_gen = s.r->toks.size(); }
     s.r->cv.notify_all();
 }
 
-// how many prompt tokens of slot s can be kept for prompt p; *restore = the SWA checkpoint must be restored first
-static int reusable(const Slot& s, const server_tokens& p, bool* restore) {
-    *restore = false;
+// how much of prompt p slot s holds: n tokens can be kept, continuing from the live rings (0), the checkpoint (1) or a restore point (2). common = tokens that are equal
+struct Reuse { int n = 0, how = 0, common = 0; std::shared_ptr<Point> pt; };
+static Reuse reusable(const Slot& s, const server_tokens& p) {
+    Reuse u;
     const int n = (int)p.size(), L = (int)s.cache.size();
     int c = std::min((int)s.cache.get_common_prefix(p), n - 1);
-    if (c <= 0) return 0;
+    if (c <= 0) return u;
     while (c > 0 && p[c] == LLAMA_TOKEN_NULL && p[c - 1] == LLAMA_TOKEN_NULL) c--;   // never resume inside a media chunk
+    u.common = c;
     const int R = pe::swa_ring(), W = pe::swa_window();
     // the SWA rings must hold the window before the resume position: positions [max(0, c - W + 1), c)
-    if (std::max(0, c - W + 1) >= std::max(L - R, s.ring_lo)) return c;
-    if (pe::has_checkpoints() && s.ck_pos > 0 && s.ck_pos <= c && std::max(0, s.ck_pos - W + 1) >= s.ck_lo) { *restore = true; return s.ck_pos; }
-    return 0;
+    if (std::max(0, c - W + 1) >= std::max(L - R, s.ring_lo)) { u.n = c; return u; }
+    if (pe::has_checkpoints() && s.ck_pos > 0 && s.ck_pos <= c && std::max(0, s.ck_pos - W + 1) >= s.ck_lo) { u.n = s.ck_pos; u.how = 1; }
+    for (auto& x : s.pts) if (x->pos <= c && x->pos > u.n) { u.n = x->pos; u.how = 2; u.pt = x; }
+    return u;
+}
+static void drop_points(Slot& s, int keep) { s.pts.erase(std::remove_if(s.pts.begin(), s.pts.end(), [&](auto& x) { return x->pos > keep; }), s.pts.end()); if (s.ck_pos > keep) s.ck_pos = -1; }
+static long ram_free_mb() { FILE* f = fopen("/proc/meminfo", "r"); if (!f) return 1L << 40; char l[128]; long kb = -1; while (fgets(l, sizeof l, f)) if (sscanf(l, "MemAvailable: %ld", &kb) == 1) break; fclose(f); return kb < 0 ? 1L << 40 : kb >> 10; }
+// RAM for restore points: env PE_SNAP_RAM_MB (default 2048, 0 = none). Full: the one that was not used for the longest time goes, in all slots
+static size_t point_max() { static const size_t one = pe::snap_bytes && pe::snap_copy ? pe::snap_bytes() : 0, most = one ? ((size_t)(getenv("PE_SNAP_RAM_MB") ? atol(getenv("PE_SNAP_RAM_MB")) : 2048) << 20) / one : 0; return most; }
+static bool point_room() { return ram_free_mb() >= (getenv("PE_SNAP_RAM_LEFT_MB") ? atol(getenv("PE_SNAP_RAM_LEFT_MB")) : 6144) + (long)(pe::snap_bytes() >> 20); }
+static void point_reserve() { auto& m = point_mem(); while (m.spare.size() < PointMem::SPARE && m.n < point_max() && point_room()) { void* d = pe::snap_alloc(); if (!d) break; m.n++; m.spare.push_back(d); } }
+static void take_point(std::vector<Slot>& slots, Slot& s, int pos) {
+    const size_t most = point_max(); static std::vector<std::weak_ptr<Point>> all;
+    const int lo = std::max(0, pos - pe::swa_window());
+    if (!most || std::max(0, pos - pe::swa_window() + 1) < std::max(s.done - pe::swa_ring(), s.ring_lo)) return;   // not in the rings any more
+    for (auto& x : s.pts) if (x->pos == pos) return;
+    const int64_t t0 = ggml_time_us(); auto pt = std::make_shared<Point>(); auto& mem = point_mem();
+    pt->d = mem.get(most, point_room());
+    all.erase(std::remove_if(all.begin(), all.end(), [](auto& w) { return w.expired(); }), all.end());
+    if (!pt->d && mem.n >= most) {   // all in use: the one that was not used for the longest time goes, in all slots
+        std::shared_ptr<Point> old; for (auto& w : all) { auto x = w.lock(); if (x && (!old || x->used < old->used)) old = x; }
+        if (!old) return;
+        for (auto& t : slots) t.pts.erase(std::remove(t.pts.begin(), t.pts.end(), old), t.pts.end());
+        if (old.use_count() == 1) std::swap(pt->d, old->d);
+    }
+    if (!pt->d) { static bool said = false; if (!said && mem.n < most) { said = true; fprintf(stderr, "restore points: too little free RAM, no new ones\n"); } return; }
+    pt->pos = pos; pt->lo = lo; pt->used = t0;
+    pe::snap_copy((int)(&s - slots.data()), pos, pt->d, true); s.pts.push_back(pt); all.push_back(pt);
+    fprintf(stderr, "slot %d: restore point at %d (%.0f MB, %.1f ms), %zu of %zu\n", (int)(&s - slots.data()), pos, pe::snap_bytes() / 1048576., (ggml_time_us() - t0) / 1000., std::min(all.size(), most), most);
+}
+// where restore points are worth taking in prompt p, of which `from` tokens are already there; part = where it parts from another conversation (0 = unknown)
+static std::vector<int> point_marks(const server_tokens& p, int from, int part) {
+    std::vector<int> m; const int n = (int)p.size(); int start = -1, first = -1, last = -1, seen = 0;
+    auto media = [&](int i) { return i > 0 && i < n && p[i] == LLAMA_TOKEN_NULL && p[i - 1] == LLAMA_TOKEN_NULL; };
+    for (int i = 0; i < n; i++) {   // a message starts with the token that the prompt starts with after BOS, if that is a special one (Muse's <|start|> is 'user defined', not 'control')
+        const llama_token t = p[i]; if (t == LLAMA_TOKEN_NULL) continue;
+        if (start < 0 && t != llama_vocab_bos(g_vocab)) { if (!(llama_vocab_get_attr(g_vocab, t) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED))) break; start = t; }
+        if (t == start && start >= 0) { if (++seen == 2) first = i; last = i; }
+    }
+    for (int q = 16384; q < n; q += 16384) m.push_back(q);
+    m.push_back(first); m.push_back(last);
+    if (std::none_of(m.begin(), m.end(), [&](int q) { return q > from && q >= 256 && q <= part && q > part - 256; })) m.push_back(part);   // a point just before it serves as well
+    for (int& q : m) while (q > 0 && media(q)) q--;
+    std::sort(m.begin(), m.end()); m.erase(std::unique(m.begin(), m.end()), m.end());
+    m.erase(std::remove_if(m.begin(), m.end(), [&](int q) { return q < 256 || q <= from || q >= n; }), m.end());
+    return m;
 }
 
 // make room in the KV pool for slot `c` to hold `ntok` positions: evict idle slots' caches (least recently used first)
@@ -164,7 +229,7 @@ static bool ensure_kv(std::vector<Slot>& slots, int c, int ntok, int keep = -1) 
         if (victim < 0) return false;
         fprintf(stderr, "KV pool: evicting the cache of idle slot %d (%zu tokens)\n", victim, slots[victim].cache.size());
         std::lock_guard<std::mutex> lk(g_slots_mu);
-        pe::kv_trim(victim, 0); slots[victim].cache.clear(); slots[victim].ck_pos = -1; slots[victim].ring_lo = 0;
+        pe::kv_trim(victim, 0); slots[victim].cache.clear(); drop_points(slots[victim], 0); slots[victim].ck_pos = -1; slots[victim].ring_lo = 0;
     }
     return true;
 }
@@ -175,7 +240,7 @@ static void scheduler() {
     for (auto& s : slots) s.cache = server_tokens(llama_tokens{}, g_mctx != nullptr);
     { std::lock_guard<std::mutex> lk(g_slots_mu); g_slots = &slots; }
     std::vector<float> cv((size_t)S * NK); std::vector<int> ct((size_t)S * NK);
-    int rr = 0;
+    int rr = 0; point_reserve();
     // while a prompt is being processed and other slots are generating, the generating slots get this share of the
     // time (decode steps between prefill batches; env PE_DECODE_SHARE, 0 = one decode step per prefill batch)
     static const double share = getenv("PE_DECODE_SHARE") ? atof(getenv("PE_DECODE_SHARE")) : 0.2;
@@ -198,47 +263,60 @@ static void scheduler() {
                 r->error = "the request exceeds the available context size (" + std::to_string(n) + " prompt tokens, context " + std::to_string(NCTX) + " per slot)";
                 r->done = true; r->cv.notify_all(); continue;
             }
-            int best = -1, breuse = -1; bool brest = false;
+            // the longest reusable prefix over all slots, busy or idle; a free slot is preferred as its source (no copy)
+            int src = -1, part = 0; Reuse u;
             for (int c = 0; c < S; c++) {
-                if (slots[c].r) continue;
-                bool rest; const int u = reusable(slots[c], r->prompt, &rest);
-                if (u > breuse || (u == breuse && slots[c].last_use < slots[best].last_use)) { best = c; breuse = u; brest = rest; }
+                if (slots[c].cache.size() == 0) continue;
+                Reuse v = reusable(slots[c], r->prompt); part = std::max(part, v.common);
+                if (v.n > u.n || (v.n == u.n && v.n > 0 && slots[src].r && !slots[c].r)) { u = v; src = c; }
             }
-            Slot& s = slots[best]; kv_rank(s, 1);
-            // a longer prefix cached in another slot (busy or idle: e.g. the same system prompt and tools of several
-            // agents) is copied over instead of being prefilled again
-            int src = -1, sreuse = breuse; bool srest = false;
-            for (int c = 0; c < S; c++) {
-                if (c == best || slots[c].cache.size() == 0) continue;
-                bool rest; const int u = reusable(slots[c], r->prompt, &rest);
-                if (u > sreuse + 256) { src = c; sreuse = u; srest = rest; }
+            // where to: the source itself if the request goes on with its conversation or little of it is lost, else the least recently used free slot (empty ones first)
+            int best = -1;
+            auto older = [&](const Slot& a, const Slot& b) { const bool ea = a.cache.size() == 0, eb = b.cache.size() == 0; return ea != eb ? ea : a.last_use < b.last_use; };
+            for (int c = 0; c < S; c++) if (!slots[c].r && (best < 0 || older(slots[c], slots[best]))) best = c;
+            if (src >= 0 && !slots[src].r) {
+                const int L = (int)slots[src].cache.size(), P = std::min(slots[src].np, L); const bool goes_on = u.common >= P - 8;   // its whole latest prompt is in the new one (the answer often comes back shortened)
+                const bool empty = best >= 0 && slots[best].cache.size() == 0;
+                if (goes_on || u.n <= 256 || (empty ? L - u.common <= 256 : P - u.common <= 1024)) best = src;
             }
-            if (src >= 0 && ensure_kv(slots, best, sreuse, src)) {
-                pe::kv_copy(best, src, sreuse, srest);
+            if (src != best && u.n <= 256) { src = best; u = reusable(slots[best], r->prompt); }   // not worth a copy
+            kv_rank(slots[best], 1);                                  // before pages are mapped: an idle slot's pages would be the first to leave the card
+            if (src != best && !ensure_kv(slots, best, u.n, src)) {   // no room for a copy: an idle source is used itself
+                pe::kv_trim(best, (int)slots[best].cache.size());
+                if (!slots[src].r) { kv_rank(slots[best], 0); best = src; kv_rank(slots[best], 1); } else { src = best; u = reusable(slots[best], r->prompt); }
+            }
+            Slot& s = slots[best];
+            int breuse = u.n; const bool brest = u.how != 0;
+            if (src != best) {
+                pe::kv_copy(best, src, breuse, u.how == 1);
                 std::lock_guard<std::mutex> lk(g_slots_mu);
-                s.cache = slots[src].cache.clone(); s.cache.keep_first(sreuse); s.ck_pos = -1;
-                s.ring_lo = srest ? slots[src].ck_lo : std::max((int)slots[src].cache.size() - pe::swa_ring(), slots[src].ring_lo);
-                fprintf(stderr, "slot %d: copied %d cached tokens from slot %d%s\n", best, sreuse, src, srest ? " (SWA checkpoint)" : "");
-                breuse = sreuse; brest = false;
-            }
-            if (brest) { pe::checkpoint(best, false); s.ring_lo = s.ck_lo; }
+                s.cache = slots[src].cache.clone(); s.cache.keep_first(breuse); s.ck_pos = -1; s.pts = slots[src].pts;
+                s.ring_lo = u.how == 1 ? slots[src].ck_lo : std::max((int)slots[src].cache.size() - pe::swa_ring(), slots[src].ring_lo);
+                fprintf(stderr, "slot %d: copied %d cached tokens from slot %d%s\n", best, breuse, src, u.how == 1 ? " (SWA checkpoint)" : u.how == 2 ? " (restore point)" : "");
+            } else if (u.how == 1) { pe::checkpoint(best, false); s.ring_lo = s.ck_lo; }
+            if (u.how == 2) { pe::snap_copy(best, breuse, u.pt->d, false); s.ring_lo = u.pt->lo; u.pt->used = ggml_time_us(); }
+            drop_points(s, breuse);
+            s.marks = point_marks(r->prompt, breuse, part > breuse + 1024 ? part : 0);
             if (breuse == 0) s.ring_lo = 0;                       // fresh start: every ring entry will be written by this request
             {
                 std::lock_guard<std::mutex> lk(g_slots_mu);
                 s.cache.keep_first(breuse);
                 pe::kv_trim(best, breuse);
                 if (s.ck_pos > breuse) s.ck_pos = -1;             // the checkpoint holds text that this request replaces: if the client leaves before a new one is taken, it must not count for the new tokens
-                s.r = r; s.done = breuse; s.gen = false; s.reused = breuse; s.t_admit = ggml_time_us();
+                s.r = r; s.np = n; s.done = breuse; s.gen = false; s.reused = breuse; s.t_admit = ggml_time_us();
             }
             try { s.gs = common_sampler_init(g_vm, r->params.sampling); }
             catch (const std::exception& e) {
                 { std::lock_guard<std::mutex> lk(r->mu); r->error = std::string("sampler: ") + e.what(); }
                 r->slot = best; finish(s, false); continue;
             }
+            if (g_lookstat) { s.look = std::make_shared<LookupStat>(); for (int i = 0; i < n; i++) s.look->L.push(r->prompt[i]); }
             r->slot = best;
             r->stats.n_prompt_cached = breuse; r->stats.n_prompt_processed = n - breuse;
             r->stats.update_prompt_start();
-            fprintf(stderr, "slot %d: prompt %d tokens, reused %d%s\n", best, n, breuse, brest ? " (SWA checkpoint)" : "");
+            if (g_read.on) { int st = -1; for (int i = 0; i < n && st < 0; i++) if (r->prompt[i] != LLAMA_TOKEN_NULL && r->prompt[i] != llama_vocab_bos(g_vocab)) { st = r->prompt[i]; break; }
+                if (st >= 0 && llama_vocab_get_attr(g_vocab, st) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED)) g_read.parts(best, r->prompt, breuse, st); }
+            fprintf(stderr, "slot %d: prompt %d tokens, reused %d%s\n", best, n, breuse, !brest ? "" : u.how == 1 ? " (SWA checkpoint)" : " (restore point)");
         }
         for (auto& s : slots) if (s.r && s.r->cancel) finish(s, false);
         bool any_gen = false, any_pf = false;
@@ -253,7 +331,7 @@ static void scheduler() {
             if (!s.r || s.gen) continue;
             rr = c + 1;
             auto& P = s.r->prompt;
-            const int n = (int)P.size();
+            const int n = (int)P.size(), was = s.done; bool other = false; for (auto& t : slots) other |= &t != &s && t.r && !t.gen;
             if (!ensure_kv(slots, c, std::min(n, s.done + std::max(PB, P[s.done] == LLAMA_TOKEN_NULL ? (int)mtmd_input_chunk_get_n_tokens(P.find_chunk(s.done).get()) : 0)))) {
                 { std::lock_guard<std::mutex> lk(s.r->mu); s.r->error = "the KV pool is full (all of it is held by running requests)"; }
                 finish(s, false); break;
@@ -282,6 +360,8 @@ static void scheduler() {
                 for (auto t : tk) s.cache.push_back(t);
                 s.done = e;
             }
+            g_read.batch(s.done - was, other); if (s.done == n) g_read.done();
+            while (!s.marks.empty() && s.marks.front() <= s.done) { take_point(slots, s, s.marks.front()); s.marks.erase(s.marks.begin()); }
             if (s.done == n) {
                 if (pe::has_checkpoints()) { pe::checkpoint(c, true); s.ck_pos = n; s.ck_lo = std::max(n - pe::swa_ring(), s.ring_lo); }
                 { std::lock_guard<std::mutex> lk(s.r->mu); s.r->stats.update_prompt_last(); }

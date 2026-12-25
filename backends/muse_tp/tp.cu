@@ -643,6 +643,26 @@ void checkpoint(int slot, bool save) {
     }
     for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); CK(cudaStreamSynchronize(g_S[d].st)); }
 }
+// restore points (engine_api.h): per GPU, SWA layer and K / V: swa_window() rows, row i = position max(0, pos - window) + i
+size_t snap_bytes() { size_t b = 0; for (int d = 0; d < NG; d++) for (auto& l : g_S[d].L) if (l.swa) b += (size_t)std::min(g_h.n_swa, l.nslots) * ((size_t)g_h.HK * g_h.hd / NG) * 2 * 2; return b; }
+void* snap_alloc() { void* p = nullptr; if (cudaMallocHost(&p, snap_bytes()) != cudaSuccess) { cudaGetLastError(); return nullptr; } return p; }
+void snap_free(void* p) { if (p) cudaFreeHost(p); }
+void snap_copy(int slot, int pos, void* host, bool save) {
+    char* o = (char*)host;
+    for (int d = 0; d < NG; d++) {
+        Shard& s = g_S[d]; CK(cudaSetDevice(d));
+        const size_t row = (size_t)g_h.HK * g_h.hd / NG * 2;
+        for (auto& l : s.L) if (l.swa) {
+            const int W = std::min(g_h.n_swa, l.nslots), lo = std::max(0, pos - W);
+            for (__half* ring : {l.kc[slot], l.vc[slot]}) {
+                for (int q = lo; q < pos;) { const int r = q % l.nslots, n = std::min(pos - q, l.nslots - r); char *h = o + (size_t)(q - lo) * row, *c = (char*)ring + (size_t)r * row;
+                    CK(cudaMemcpyAsync(save ? h : c, save ? c : h, (size_t)n * row, save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice, s.st)); q += n; }
+                o += (size_t)W * row;
+            }
+        }
+    }
+    for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); CK(cudaStreamSynchronize(g_S[d].st)); }
+}
 // copy the cached prefix of slot `src` (positions [0, ntok)) into slot `dst`: global-layer K/V rows, and the SWA rings
 // (from src's checkpoint when from_ckpt). dst must already hold ntok positions in the pool (kv_ensure).
 void kv_copy(int dst, int src, int ntok, bool from_ckpt) {

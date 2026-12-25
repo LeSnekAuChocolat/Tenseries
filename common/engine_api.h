@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */ // engine_api.h — host API of the two-GPU Muse Glimmer engine (tp.cu), used by the server.
 #pragma once
+#include <cstddef>
 namespace pe {
 // loads both GPUs; returns false on failure. n_ctx: max positions per slot. pool_tokens > 0: the global layers' KV
 // is a paged pool of that many tokens shared by all slots (map with kv_ensure before use); 0: n_ctx per slot, fixed
@@ -37,6 +38,11 @@ void kv_copy(int dst, int src, int ntok, bool from_ckpt);
 void prefill_topk(int slot, const int* toks, int n, int p0, float* vals_out, int* toks_out);
 // ---- optional (weak): engines that can keep part of the KV memory or some layers in RAM. Check the address before calling.
 struct Residency { int layers, layers_ram; int kv_vram_tokens, kv_ram_limit_tokens; long long kv_ram_bytes, swapped_in, swapped_out, swap_us; int page_tokens; };   // bytes copied RAM -> card / card -> RAM so far
+// restore points in RAM: the SWA rings' last swa_window() positions before `pos` (the global layers' K/V are never overwritten). snap_save: the ring must still hold them
+__attribute__((weak)) size_t snap_bytes();                          // of one restore point
+__attribute__((weak)) void* snap_alloc();                           // pinned host memory, nullptr = none left
+__attribute__((weak)) void snap_free(void* p);
+__attribute__((weak)) void snap_copy(int slot, int pos, void* host, bool save);
 __attribute__((weak)) void kv_use(int slot, int rank);              // 0 idle, 1 reading its prompt, 2 writing. Idle slots leave the card first, least recently used first
 __attribute__((weak)) void kv_balance();                            // bring pages of active slots back to the card if there is room; call before a batch or step
 __attribute__((weak)) void residency(Residency* r);                 // any thread

@@ -19,11 +19,12 @@ __global__ void k_addnorm(float* __restrict__ X, Res u, const float* __restrict_
     NOUNROLL for (int c = blockIdx.x; c < T; c += gridDim.x) { float x[4], a = 0.f; int sl[NUSE]; float w[NUSE];
         if (u.yd) { UNROLL for (int k = 0; k < NUSE; k++) { sl[k] = u.slot ? u.slot[c * NUSE + k] : c * NUSE + k; w[k] = u.w[c * NUSE + k]; } }
         UNROLL for (int j = 0; j < 4; j++) { const int d = t + j * 672; float v = X[(size_t)c * E + d];
-            if (u.o) NOUNROLL for (int k = 0; k < u.ks; k++) v += u.o[(size_t)(c * u.ks + k) * E + d];
+            if (u.o) { if (u.ks <= 2) { UNROLL for (int k = 0; k < 2; k++) if (k < u.ks) v += u.o[(size_t)(c * u.ks + k) * E + d]; } else NOUNROLL for (int k = 0; k < u.ks; k++) v += u.o[(size_t)(c * u.ks + k) * E + d]; }   // ks <= 2 in practice: loads of both parts issued together, same order of additions
             if (u.yd) { float y[NUSE]; UNROLL for (int k = 0; k < NUSE; k++) y[k] = u.yd[(size_t)sl[k] * E + d]; UNROLL for (int k = 0; k < NUSE; k++) v = fmaf(y[k], w[k], v); }
             x[j] = v; X[(size_t)c * E + d] = v; a = fmaf(v, v, a); }
         const float r = rsqrtf(bsum(a, red) / E + eps);
-        NOUNROLL for (int j = 0; j < 4; j++) { const int d = t + j * 672; const float v = x[j] * r * gamma[d]; if (xn) xn[(size_t)c * E + d] = v; act_batch(v, q, qs, c * (E / 32) + (d >> 5), a16); } } }
+        UNROLL for (int j = 0; j < 4; j++) { const int d = t + j * 672; const float v = x[j] * r * gamma[d];   // unrolled: the 4 warp reductions of act_batch overlap (k_addnorm 5.9 -> 4.7 us, bit-identical)
+ if (xn) xn[(size_t)c * E + d] = v; act_batch(v, q, qs, c * (E / 32) + (d >> 5), a16); } } }
 // relu(y)^2 -> activations
 __global__ void k_relu2(const float* __restrict__ y, int n, uint4* __restrict__ q, float* __restrict__ qs, int a16) { NOUNROLL FORU(u, n / 32) { const float v = fmaxf(y[(size_t)u * 32 + LANE], 0.f); act_batch(v * v, q, qs, u, a16); } }
 // router: top 6 of sigmoid(logits) + bias (ties: lowest index first); weights = 2.5 * p / sum p
@@ -105,6 +106,10 @@ __global__ void __launch_bounds__(256) k_dattn(const float* __restrict__ q, KvP 
     const size_t p = ((size_t)c * 32 + hq) * nsplit + sp; if (part == 0) { pm[p] = m; pl[p] = l; } UNROLL for (int i = 0; i < DPT; i++) pacc[p * 128 + part * DPT + i] = acc[i]; }
 // The same, limited by arithmetic instead of shared memory (~29 words per clock and SM): a thread holds 8 dimensions of H query heads, so every key /
 // value loaded once serves H heads. 16 dot products are summed in 15 shuffles (thread i ends up with the score of key i), weights come by shuffle.
+// one butterfly step of k_dattn3 with a compile-time width: the runtime-bound inner loop was not unrolled, so v[][16] lived in local memory
+// inside the key loop (112 LDL/STL per pass). Same operations, same order: bit-identical, 35-58 % faster.
+template <int O> __device__ __forceinline__ void bfly3(float* v, int part) { const bool up = part & O;
+    UNROLL for (int i = 0; i < O; i++) { const float lo = v[i], hi = v[i + O]; v[i] = (up ? hi : lo) + __shfl_xor_sync(0xffffffff, up ? lo : hi, O); } }
 template<int H> __global__ void __launch_bounds__(256 / H) k_dattn3(const float* __restrict__ q, KvP a, int nsplit, float scale, float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc) {
     enum { NT = 256 / H, KCH = 16, LD = KCH * 16 / NT }; __shared__ float4 buf[KCH][32]; const int c = blockIdx.x / (2 * nsplit), kh = blockIdx.x / nsplit % 2, sp = blockIdx.x % nsplit, t = threadIdx.x, part = t % 16, h0 = kh * 16 + t / 16 * H, hi16 = t & 16, e = part * 2;
     const int n = a.pos[c] + 1, L = ((n + nsplit - 1) / nsplit + KCH - 1) / KCH * KCH, s0 = sp * L, s1 = min(n, s0 + L); const uint4* kc = (const uint4*)(a.k[c] + kh * 128), *vc = (const uint4*)(a.v[c] + kh * 128); float qv[H][8], acc[H][8], m[H], l[H];
@@ -115,7 +120,7 @@ template<int H> __global__ void __launch_bounds__(256 / H) k_dattn3(const float*
     NOUNROLL for (int c0 = s0; c0 < s1; c0 += KCH) { __syncthreads(); fill(kc, c0); __syncthreads(); float v[H][16], w[H];
         UNROLL for (int j = 0; j < 16; j++) { const float4 x = buf[j][e], y = buf[j][e + 1];
             UNROLL for (int h = 0; h < H; h++) { const float* g = qv[h]; float r = g[0] * x.x; r = fmaf(g[1], x.y, r); r = fmaf(g[2], x.z, r); r = fmaf(g[3], x.w, r); r = fmaf(g[4], y.x, r); r = fmaf(g[5], y.y, r); r = fmaf(g[6], y.z, r); v[h][j] = fmaf(g[7], y.w, r); } }
-        UNROLL for (int h = 0; h < H; h++) { UNROLL for (int o = 8; o; o >>= 1) { const bool up = part & o; UNROLL for (int i = 0; i < o; i++) { const float lo = v[h][i], hi = v[h][i + o]; v[h][i] = (up ? hi : lo) + __shfl_xor_sync(0xffffffff, up ? lo : hi, o); } }
+        UNROLL for (int h = 0; h < H; h++) { bfly3<8>(v[h], part); bfly3<4>(v[h], part); bfly3<2>(v[h], part); bfly3<1>(v[h], part);
             const float s = c0 + part < s1 ? v[h][0] : -INFINITY; float cm = s; UNROLL for (int o = 8; o; o >>= 1) cm = fmaxf(cm, __shfl_xor_sync(0xffffffff, cm, o)); cm = fmaxf(cm, m[h]);
             const float r = __expf(m[h] - cm); w[h] = __expf(s - cm); l[h] = l[h] * r + w[h]; m[h] = cm; UNROLL for (int i = 0; i < 8; i++) acc[h][i] *= r; }
         __syncthreads(); fill(vc, c0); __syncthreads();

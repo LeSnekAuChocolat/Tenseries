@@ -21,6 +21,7 @@ void attn_prefill2(const float* q, const __half* kc, const __half* vc, int nhq, 
 // same result via cuBLAS fp16 GEMMs (S = QK^T, softmax, split-K P.V) using the GEMM scratch; nhk > 1 only with a window
 void attn_prefill_gemm(const float* q, const __half* kc, const __half* vc, int nhq, int T, int p0, int window, int nslots,
                        float scale, float* out, PrefillScratch& sc, cudaStream_t st, int nhk = 1);
+extern bool pf_fused_default;   // may the two functions around this line use the fused kernel (attn_fused.cuh)? env PF_ATTN_FUSED=0/1 overrides it
 // default for the global layers (sm_60): key tiles, split score GEMMs, online softmax per 128-key chunk
 void attn_prefill_tiled(const float* q, const __half* kc, const __half* vc, int nhq, int T, int p0, int window, int nslots,
                         float scale, float* out, PrefillScratch& sc, cudaStream_t st, int nhk = 1,

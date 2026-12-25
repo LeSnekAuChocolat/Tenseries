@@ -16,6 +16,7 @@
 #include "sampling.h"
 #include "cpp-httplib/httplib.h"
 #include "gguf.h"
+#include "../../common/readstat.h"
 #include <unistd.h>
 #include <algorithm>
 #include <atomic>
@@ -175,6 +176,7 @@ static bool next_gs(Slot& s, const float* v, const int* t, int n, int row) {
 }
 
 static std::atomic<float> g_tps{1300.f};           // measured prefill speed
+static ReadStat g_read;
 static llama_token g_im_start = -1;
 
 // Encoded images, newest last (the last 16 are kept, ~17 MB each at most). One encoding at a time, on its own thread
@@ -285,6 +287,7 @@ static void scheduler() {
                 std::string err; try { s.gs = common_sampler_init(g_vm, r->params.sampling); if (!s.gs) err = "cannot use this grammar"; } catch (const std::exception& e) { err = e.what(); }
                 if (!err.empty()) { { std::lock_guard<std::mutex> lk(r->mu); r->error = "sampler: " + err; } finish(s, false); continue; }
             }
+            g_read.parts(dst, r->prompt, pos, g_im_start);
             fprintf(stderr, "slot %d: prompt %d tokens, reused %d%s\n", dst, n, pos, pos && src != dst ? (" from slot " + std::to_string(src)).c_str() : "");
         }
         for (auto& s : slots) if (s.r && s.r->cancel) finish(s, false);
@@ -328,6 +331,7 @@ static void scheduler() {
             live::prefill(e - s.done, ggml_time_us() - t0);
             if (mark) pe::snapshot(c);
             const double dt = (ggml_time_us() - t0) * 1e-6;
+            { bool other = false; for (auto& t : slots) other |= &t != &s && t.r && !t.gen; g_read.batch(e - s.done, other); if (e == n) g_read.done(); }
             if (tk.size() >= 1024) g_tps = 0.8f * g_tps + 0.2f * (float)(tk.size() / dt);
             dec_budget = dt * DEC_SHARE / (1 - DEC_SHARE);
             { std::lock_guard<std::mutex> lk(g_slots_mu); for (auto t : tk) s.cache.push_back(t); s.done = e; }

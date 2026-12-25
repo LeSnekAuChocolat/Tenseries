@@ -116,6 +116,7 @@ def load_catalog():
 
 
 GPU_FIELDS = "index,name,compute_cap,memory.used,memory.total,utilization.gpu,temperature.gpu,power.draw,power.limit,pci.bus_id"
+HELPER_MIN_FREE_MB = int(os.environ.get("PE_HELPER_MIN_FREE_MB", "2000"))   # helper cards (deployment option "helpers"): free memory needed on the card
 _gpus = []
 _gpus_lock = threading.Lock()
 
@@ -287,6 +288,8 @@ def validate(cfg, cat, gpus):
             v = d.get(p, b.get("defaults", {}).get(p))
             if not isinstance(v, int) or not lo <= v <= hi:
                 errors.append(f"{did}: {p} must be an integer in {lo}..{hi}")
+        if "helpers" in d and (not isinstance(d["helpers"], bool) or (d["helpers"] and not b["id"].startswith("cascade"))):
+            errors.append(f"{did}: helpers must be true or false, and true only for a cascade backend")
         known = {o["env"]: o for o in b.get("options", [])}
         for k, v in (d.get("options") or {}).items():
             o = known.get(k)
@@ -439,6 +442,12 @@ class Deployment:
         for k, v in (self.spec.get("options") or {}).items():
             if str(v) != "":
                 env[k] = str(v)
+        if self.spec.get("helpers") and b["id"].startswith("cascade"):   # helper cards for long prompts (off by default)
+            hs, of = self.pick_helpers()
+            if hs:
+                env.update({"CUDA_VISIBLE_DEVICES": ",".join(map(str, list(self.spec["gpus"]) + hs)), "PE_HELPERS": "1",
+                            "PE_HELPERS_OF": ",".join(of), "PE_HELPERS_PORT": str(PORT)})
+            log(f"{self.id}: helper cards {hs or 'none'}" + (f" (deployments there: {','.join(of) or '-'})" if hs else ""))
         main, rest = cpu_plan(self.id)
         if main is not None:
             env["PE_CPU_MAIN"], env["PE_CPU_REST"] = str(main), rest
@@ -447,6 +456,21 @@ class Deployment:
         scope = ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={b.get('memory_max', '30G')}",
                  "--unit", f"tenseries-{self.id}-{int(time.time())}"]
         return scope + argv, env, m.get("ram_gb", 16)
+
+    def pick_helpers(self):
+        """Cards an engine with "helpers" may also use: sm_60 or sm_61, not its own, at least HELPER_MIN_FREE_MB free, and every
+        deployment on the card ready (measured then) or none there at all. In doubt (a deployment on it starting, stopped or failed) the card stays out."""
+        hs, of = [], []
+        for g in query_gpus() or []:   # fresh, not the poller's snapshot: a deployment that just became ready may not show its memory there yet
+            idx = g["index"]
+            if idx in self.spec["gpus"] or str(g.get("cc")) not in ("6.0", "6.1") or g.get("mem_total_mb") is None or g.get("mem_used_mb") is None:   # helper kernels exist for sm_60 / sm_61 only
+                continue
+            owners = [d for d in SUP.deps.values() if d is not self and idx in d.spec["gpus"] and d.spec.get("enabled", True)]
+            if any(d.state != "ready" for d in owners) or g["mem_total_mb"] - g["mem_used_mb"] < HELPER_MIN_FREE_MB:
+                continue
+            hs.append(idx)
+            of += [d.id for d in owners if d.id not in of]
+        return hs, of
 
     def _reader(self, proc, logf):
         for raw in proc.stdout:
@@ -666,6 +690,11 @@ class Supervisor:
             if not starting and self.start_queue:
                 with self.lock:
                     did = self.start_queue.popleft() if self.start_queue else None
+                    # deployments with "helpers" start last: the others first (one at a time, each until ready), so that their cards can be judged
+                    d0 = self.deps.get(did)
+                    if d0 and d0.spec.get("helpers") and any(not (self.deps.get(x) and self.deps[x].spec.get("helpers")) for x in self.start_queue):
+                        self.start_queue.append(did)
+                        did = None
                 dep = self.deps.get(did)
                 if dep:
                     # a card still held by another (stopping) deployment: wait
@@ -935,7 +964,7 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/web/"):
             return self.static(path)
         if path in ("/health", "/v1/health"):
-            deps = [{"id": d.id, "state": d.state} for d in SUP.deps.values()]
+            deps = [{"id": d.id, "state": d.state, "active": d.inflight} for d in SUP.deps.values()]   # active: requests in flight on this deployment (a numbers-only field, e.g. for sharing a card while another model is idle)
             ok = any(d["state"] == "ready" for d in deps)
             active = sum(d.inflight for d in SUP.deps.values())
             return self.send(200 if ok else 503, {"status": "ok" if ok else "unavailable", "deployments": deps,

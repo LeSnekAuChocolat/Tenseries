@@ -7,6 +7,8 @@
 #include "../../common/qmat.cuh"
 #include "../../common/ops.cuh"
 #include "../../common/prefill.cuh"
+// one card: the fused prompt attention is off by default. With it, 4 requests at once and the same request alone gave other words in 1 of 4 test prompts (without it in 0 of 4). PF_ATTN_FUSED=1 switches it on
+static const bool g_fused_off = (eng::pf_fused_default = false);
 #include "../../common/engine_api.h"
 #include "../../common/tiermem.hpp"
 #include "ggml.h"

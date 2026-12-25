@@ -177,7 +177,8 @@ void qmat_gemv(const QMat& m, const ActIn& in, float* y, cudaStream_t st, float*
             else b256 = big || (w256 && !small_n) || (std::is_same<T, IQ3S>::value && m.K > 6656);
             (void)k_quant;
             if (nc == 2) { if (b256) launch_n<TN, 2, 256>(m, xh, xs, as, y, st, ka); else launch_n<TN, 2, 128>(m, xh, xs, as, y, st, ka); }
-            else if (nc <= 4) { if (b256) launch_n<TN, 4, 256>(m, xh, xs, as, y, st, ka, nc); else launch_n<TN, 4, 128>(m, xh, xs, as, y, st, ka, nc); }  // 3 columns run as 4, only 3 are stored
+            else if (nc == 3) { if (b256) launch_n<TN, 3, 256>(m, xh, xs, as, y, st, ka); else launch_n<TN, 3, 128>(m, xh, xs, as, y, st, ka); }   // 9-34 % faster than 4 columns with one unused (g1/lab)
+            else if (nc <= 4) { if (b256) launch_n<TN, 4, 256>(m, xh, xs, as, y, st, ka); else launch_n<TN, 4, 128>(m, xh, xs, as, y, st, ka); }
             else {
                 // 16 columns per launch where the table leaves room in shared memory, else 8 (IQ2_S, IQ2_XS)
                 constexpr bool fit16 = TN::GRID_BYTES + 16 * 2048 + 4 * TN::NSCF + 16 * 32 * 16 <= 48 * 1024;

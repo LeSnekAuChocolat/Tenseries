@@ -391,8 +391,12 @@ __global__ void k_attn_reduce(const __half* __restrict__ part, int nc, int Mq, c
     }
 }
 
+// one kernel for the whole attention (attn_fused.cuh); small batches stay on the older paths, which are as fast there. PF_ATTN_FUSED=0: never. Too little scratch: the older path, said once
+bool pf_fused_default = true;   // muse_sm60 sets it to false
+static bool fused_for(int T, int p0, int window, const PrefillScratch& sc);
 void attn_prefill_gemm(const float* q, const __half* kc, const __half* vc, int nhq, int T, int p0, int window, int nslots,
                        float scale, float* out, PrefillScratch& sc, cudaStream_t st, int nhk) {
+    if (window > 0 && nhq == 16 * nhk && fused_for(T, p0, window, sc)) { attn_prefill_tiled(q, kc, vc, nhq, T, p0, window, nslots, scale, out, sc, st, nhk, nullptr, 0); return; }
     PTimer tm("attention", st);
     static const int KCH = getenv("PF_ATTN_KCH") ? atoi(getenv("PF_ATTN_KCH")) : (attn_fp16() ? 512 : 128);   // P.V keys per fp16-accumulated chunk
     if (nhq != 16 * nhk || (nhk > 1 && window <= 0)) throw std::runtime_error("attn_prefill_gemm: 16 query heads per KV head expected");
@@ -528,16 +532,28 @@ __global__ void k_chunk_merge(const __half* __restrict__ part, int Mq, int nch, 
         for (int c = 0; c < nch; c++) { const float f = w[c]; if (f == 0.f) continue; const float2 v = __half22float2(((const __half2*)(part + ((size_t)c * Mq + m) * 128))[t]); a.x = fmaf(v.x, f, a.x); a.y = fmaf(v.y, f, a.y); }
         if (end) { const float r = 1.f / sum; a.x *= r; a.y *= r; } *o = a; if (t == 0) { M[m] = mx; R[m] = sum; } __syncthreads(); } }
 
+} // namespace eng
+#include "attn_fused.cuh"
+namespace eng {
+static int fused_room(int T, const PrefillScratch& sc) { const size_t Mq = (size_t)(T + 7) / 8 * 128, e = sc.p_elems / 2; return e < 2 * Mq ? 0 : (int)std::min<size_t>((e - 2 * Mq) / (Mq * 130), 1 << 20); }   // segments (output, max, sum as fp32) that fit
+static bool fused_for(int T, int p0, int window, const PrefillScratch& sc) {
+    static const bool on = getenv("PF_ATTN_FUSED") ? atoi(getenv("PF_ATTN_FUSED")) != 0 : pf_fused_default; static const int tg = getenv("PF_FUSED_T") ? atoi(getenv("PF_FUSED_T")) : 32, tw = getenv("PF_FUSED_TW") ? atoi(getenv("PF_FUSED_TW")) : 192;
+    if (!on || attn_fp16() || T < (window > 0 ? tw : tg)) return false;
+    const int need = window > 0 ? (std::min(p0 + T, window + T + af::SW) + af::SW - 1) / af::SW : af::seg_at(std::min(p0 + T, af::Z0)); if (need <= fused_room(T, sc) && (window <= 0 || ((size_t)(T + 7) / 8 * 8 * 16 + 2 * (size_t)(window + T + af::SW)) * 128 <= sc.w16_elems)) return true;
+    static bool said = false; if (!said) { said = true; fprintf(stderr, "prompt attention: scratch for %d segments, %d needed (batch %d): older, slower path\n", fused_room(T, sc), need, T); } return false; }
 void attn_prefill_tiled(const float* q, const __half* kc, const __half* vc, int nhq, int T, int p0, int window, int nslots, float scale, float* out, PrefillScratch& sc, cudaStream_t st, int nhk, const unsigned char* ram, int ptok) {
     PTimer tm("attention", st); if (nhq != 16 * nhk) throw std::runtime_error("attn_prefill_tiled: 16 query heads per KV head expected");
     static const int NKT = getenv("PF_ATTN_NKT") ? atoi(getenv("PF_ATTN_NKT")) : 8192, KD = attn_fp16() ? 128 : getenv("PF_ATTN_KD") ? atoi(getenv("PF_ATTN_KD")) : 64;
     cublasHandle_t h = blas(); BCK(cublasSetStream(h, st)); const __half one = __float2half(1.f), zero = __float2half(0.f);
-    __half *q16 = sc.W16, *kg = q16 + (size_t)T * 16 * 128, *vg = kg + (size_t)(window + T + TKC) * 128;
-    if ((size_t)(vg - sc.W16) + (size_t)(window + T + TKC) * 128 > sc.w16_elems) throw std::runtime_error("attn_prefill_tiled: W16 scratch");
+    const bool fuse = fused_for(T, p0, window, sc); const int GAP = fuse ? std::max<int>(TKC, af::SW) : TKC;   // the fused path gathers from a fixed position on: up to SW - 1 keys before the window (in a full ring these may already hold newer keys: finite, and masked in the kernel)
+    __half *q16 = sc.W16, *kg = q16 + (size_t)((T + 7) / 8 * 8) * 16 * 128, *vg = kg + (size_t)(window + T + GAP) * 128;
+    if ((size_t)(vg - sc.W16) + (size_t)(window + T + GAP) * 128 > sc.w16_elems) throw std::runtime_error("attn_prefill_tiled: W16 scratch");
     const int span = (window > 0 ? std::min(p0 + T, window + T) : p0 + T), nkt = std::min(NKT, (span + TKC - 1) / TKC * TKC), nct = nkt / TKC;
     const size_t per_row = (size_t)nkt * 2 + (size_t)nct * (128 + 4) + 8; int Tq = (int)std::min<size_t>(T, (sc.p_elems - 256) / (per_row * 16)); if (Tq < 1) throw std::runtime_error("attn_prefill_tiled: scratch"); if (Tq < T) Tq = std::max(1, Tq / 32 * 32);
     // Keys and values are read where they are (rows of nhk x 128). The GEMMs read a tile many times, so tiles that lie (partly) in RAM are first copied
     // to scratch, once per call if all of them fit; same row stride there, so the same GEMM kernels run and the result does not depend on where the tile was.
+    // T is rounded up to 8 rows (q and out must have room for them; their results are not used): one fused kernel per group of tiles (env PF_ATTN_FUSED=0: the GEMM path below)
+    static const bool s32 = getenv("PF_ATTN_S32") && atoi(getenv("PF_ATTN_S32"));   // global layers: scores summed in fp32 too
     const int hs = window > 0 ? 128 : nhk * 128; const size_t tile_n = (size_t)nkt * hs, stage_n = window > 0 ? 0 : (sc.w16_elems - (size_t)(kg - sc.W16)) / (2 * tile_n);
     std::vector<int> at(window > 0 ? 0 : (span + nkt - 1) / nkt, -1); size_t staged = 0;
     auto tile = [&](int k0, const __half*& Kt, const __half*& Vt) { const int i = k0 / nkt, n = std::min(nkt, p0 + T - k0); Kt = kc + (size_t)k0 * hs; Vt = vc + (size_t)k0 * hs; if (!ram) return;
@@ -546,6 +562,25 @@ void attn_prefill_tiled(const float* q, const __half* kc, const __half* vc, int 
             for (int a = k0; a < k0 + n;) { const int e = std::min(k0 + n, (a / ptok + 1) * ptok); const size_t o = (size_t)(a - k0) * hs, nb = (size_t)(e - a) * hs * 2;   // page by page: one copy must not span two kinds of memory
                 PCK(cudaMemcpyAsync(kg + 2 * at[i] * tile_n + o, kc + (size_t)a * hs, nb, cudaMemcpyDefault, st)); PCK(cudaMemcpyAsync(kg + (2 * at[i] + 1) * tile_n + o, vc + (size_t)a * hs, nb, cudaMemcpyDefault, st)); a = e; } }
         Kt = kg + 2 * at[i] * tile_n; Vt = kg + (2 * at[i] + 1) * tile_n; };
+    if (fuse && window > 0) { const int Mq = (T + 7) / 8 * 128, first = std::max(0, p0 - window + 1) / af::SW * af::SW, n = p0 + T - first, sg = af::SW, ns = (n + sg - 1) / sg;   // from a fixed position on; keys before the window are masked
+        float *part = (float*)sc.P, *pm = part + (size_t)ns * Mq * 128, *pr = pm + (size_t)ns * Mq, *Mx = pr + (size_t)ns * Mq, *R = Mx + Mq;
+        for (int kh = 0; kh < nhk; kh++) { af::k_qT<<<std::min(448, Mq / 32), 512, 0, st>>>(q, nhk, kh, Mq, scale, q16);
+            const bool wrap = first % nslots + n > nslots || nhk > 1; const __half *K = kc + (size_t)(first % nslots) * 128, *V = vc + (size_t)(first % nslots) * 128;   // ring without a wrap: read in place
+            if (wrap) { k_gather_kv<<<std::min(1024, (n * 16 + 255) / 256), 256, 0, st>>>(kc, vc, first, n, nslots, nhk, kh, kg, vg); K = kg; V = vg; }
+            { PTimer t1("att fused", st); af::k_fused<true><<<dim3(Mq / 128, ns), 256, 0, st>>>(q16, K, V, 128, Mq, n, p0 - first, p0 - window + 1 - first, sg, part, pm, pr); }
+            { PTimer t1("att reduce", st); af::k_fused_merge<<<std::min(448, Mq / 8), 256, 0, st>>>(part, pm, pr, Mq, ns, true, true, Mx, R, out, nhk, kh); } }
+        return; }
+    if (fuse) { const int Mq = (T + 7) / 8 * 128, P = p0 + T, gmax = std::min(fused_room(T, sc), af::seg_at(P)); float *part = (float*)sc.P, *pm = part + (size_t)gmax * Mq * 128, *pr = pm + (size_t)gmax * Mq, *Mx = pr + (size_t)gmax * Mq, *R = Mx + Mq;
+        for (int kh = 0; kh < nhk; kh++) { af::k_qT<<<std::min(448, Mq / 32), 512, 0, st>>>(q, nhk, kh, Mq, scale, q16);
+            // neighbouring tiles on the card share a launch, a tile from RAM gets its own; one launch has one segment length
+            auto launch = [&](int g0, int a, int n, const __half* Kt, const __half* Vt) { while (n > 0) { PTimer t1("att fused", st); const int m = a < af::Z0 ? std::min(n, af::Z0 - a) : n, sg = a < af::Z0 ? af::S0 : af::SEG; const size_t o = (size_t)(af::seg_at(a) - af::seg_at(g0)) * Mq;
+                (s32 ? af::k_fused<true> : af::k_fused<false>)<<<dim3(Mq / 128, (m + sg - 1) / sg), 256, 0, st>>>(q16, Kt + kh * 128, Vt + kh * 128, hs, Mq, m, p0 - a, -(1 << 28), sg, part + o * 128, pm + o, pr + o); a += m; n -= m; Kt += (size_t)m * hs; Vt += (size_t)m * hs; } };
+            for (int g0 = 0, g1; g0 < P; g0 = g1) { g1 = std::min(P, g0 + nkt); while (g1 < P && af::seg_at(std::min(P, g1 + nkt)) - af::seg_at(g0) <= gmax) g1 = std::min(P, g1 + nkt); int ra = g0, rn = 0;
+                for (int k0 = g0; k0 < g1; k0 += nkt) { const int nk = std::min(nkt, g1 - k0); const __half *Kt, *Vt; tile(k0, Kt, Vt);
+                    if (Kt == kc + (size_t)k0 * hs) { if (!rn) ra = k0; rn += nk; } else { launch(g0, ra, rn, kc + (size_t)ra * hs, vc + (size_t)ra * hs); rn = 0; launch(g0, k0, nk, Kt, Vt); } }
+                launch(g0, ra, rn, kc + (size_t)ra * hs, vc + (size_t)ra * hs);
+                { PTimer t1("att reduce", st); af::k_fused_merge<<<std::min(448, Mq / 8), 256, 0, st>>>(part, pm, pr, Mq, af::seg_at(g1) - af::seg_at(g0), g0 == 0, g1 >= P, Mx, R, out, nhk, kh); } } }
+        return; }
     for (int kh = 0; kh < nhk; kh++) { q16_of(q, T, nhk, kh, scale, q16, st);
     for (int t0 = 0; t0 < T; t0 += Tq) { const int tq = std::min(Tq, T - t0), Mq = tq * 16, first = window > 0 ? std::max(0, p0 + t0 - window + 1) : 0, Pk = p0 + t0 + tq - first; const __half *K = kc, *V = vc;
         if (window > 0) { k_gather_kv<<<std::min(1024, (Pk * 16 + 255) / 256), 256, 0, st>>>(kc, vc, first, Pk, nslots, nhk, kh, kg, vg); K = kg; V = vg; }

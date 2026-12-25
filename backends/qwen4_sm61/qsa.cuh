@@ -26,6 +26,10 @@ template <int STK, int ST> __global__ void __launch_bounds__(STK * 16) p_score16
         if (tk < T && p < np) { sc[(size_t)tk * stride + p] = v; mx[c] = fmaxf(mx[c], v); } }
 #pragma unroll
     for (int c = 0; c < 2; c++) { const float m = wmax(mx[c]); if (l == 0 && t0 + w * 2 + c < T) tm[(t0 + w * 2 + c) * npb + pb] = m; } }
+// one butterfly step of p_score1 with a compile-time width, so that s stays in registers
+template <int M> __device__ __forceinline__ void bfly1(float* v, int l) { const bool up = l & M;
+#pragma unroll
+    for (int i = 0; i < M; i++) { const float keep = up ? v[i + M] : v[i], give = up ? v[i] : v[i + M]; v[i] = keep + __shfl_xor_sync(0xffffffff, give, M); } }
 // decode: one token per slot. A warp takes 4 pools at a time, lane = 4 dims of the key; the queries stay in registers. Grid = slots x blocks, tiles as above
 __global__ void __launch_bounds__(256) p_score1(const float* __restrict__ iq, ARows A, int np, float* __restrict__ sc, int stride, float* __restrict__ tm) {   // np = pools of the longest slot; block = one tile of 256 pools
     const int t = threadIdx.x, l = t & 31, w = t >> 5, npb = (np + SPB - 1) / SPB, c = blockIdx.x / npb, pb = blockIdx.x % npb, n = min(np, (A.at(c) + 1) / KPOOL); const __half* pk = A.cache(c).pk + (size_t)pb * PKT * A.cache(c).nl * IDIM; float4 q[IH]; float mx = 0.f;
@@ -37,11 +41,7 @@ __global__ void __launch_bounds__(256) p_score1(const float* __restrict__ iq, AR
 #pragma unroll
             for (int h = 0; h < IH; h++) s[j][h] = a.x * q[h].x + a.y * q[h].y + b.x * q[h].z + b.y * q[h].w; }
         // 16 sums at once: every step halves the number of values per lane; lane l ends with value l & 15
-        float* v = &s[0][0];
-#pragma unroll
-        for (int b = 3; b >= 0; b--) { const int m = 1 << b; const bool up = l >> b & 1;
-#pragma unroll
-            for (int i = 0; i < m; i++) { const float keep = up ? v[i + m] : v[i], give = up ? v[i] : v[i + m]; v[i] = keep + __shfl_xor_sync(0xffffffff, give, m); } }
+        float* v = &s[0][0]; bfly1<8>(v, l); bfly1<4>(v, l); bfly1<2>(v, l); bfly1<1>(v, l);   // (a runtime-bound inner loop was not unrolled: s lived in local memory)
         float x = fmaxf(v[0] + __shfl_xor_sync(0xffffffff, v[0], 16), 0.f); x += __shfl_xor_sync(0xffffffff, x, 1); x += __shfl_xor_sync(0xffffffff, x, 2);   // value l & 15 = pool (l >> 2) & 3, head l & 3
         const int p = pb * SPB + g * 32 + w * 4 + (l >> 2); if (l < 16 && !(l & 3) && p < np) sc[(size_t)c * stride + p] = p < n ? x : 0.f; mx = fmaxf(mx, x); }
     mx = wmax(mx); __shared__ float red[8]; if (l == 0) red[w] = mx; __syncthreads(); if (t == 0) { for (int i = 1; i < 8; i++) mx = fmaxf(mx, red[i]); tm[c * npb + pb] = mx; } }

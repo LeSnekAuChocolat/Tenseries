@@ -486,8 +486,11 @@ template <int NC> static void decode_n(Model& m, Pre& p, Work& w, Slot* const* s
             if (np > TOPK / KPOOL) { const int nt = (np + SPB - 1) / SPB; p_score1<<<NC * nt, 256, 0, st>>>(p.iq, ar, np, p.sc, np, p.tm); P("qsa score", st); p_select2<<<NC, 1024, 0, st>>>(p.sc, np, p.tm, nt, ar, TOPK / KPOOL, p.sel, TOPK / KPOOL); P("qsa select", st); }
             p_attn<<<NC * nch * NKV, 256, 0, st>>>(p.q, p.qs, ar, p.sel, NC, 16, nch, w.part, w.pm); p_attn_fin<<<NC * NH, 256, 0, st>>>(w.part, w.pm, nch, p.qg, 1, NC, p.aO.q, p.aO.s, 0); P("attention", st); }
         gemvn<NC>(p, l.out, p.aO, p.ysd, st); P("attn/ssm out", st); u = PUpd{p.ysd, nullptr, nullptr, nullptr, nullptr, p.inj}; ko = 1; mix(l.hf);
-        fgemv(l.router, p.mix, p.rl, st, NC, E); p_route<<<1, 32 * NC, 0, st>>>(p.rl, NC, p.ids, p.wE); P("router", st); const int nm = NC * NUSE, ng = NC == 3 ? 32 : nm;   // the GEMV needs a power of two: 3 sequences also compute 8 unused rows
-        gemv(l.gu, p.aM, p.yg, st, p.ids, ng, 4); P("experts gate+up", st); p_ffact<<<nm * 4, 128, 0, st>>>(p.yg, nm, p.aF.q, p.aF.s, 0); P("ffn act", st); gemv(l.dn, p.aF, p.yd, st, p.ids, ng, 1); P("experts down", st);
+        fgemv(l.router, p.mix, p.rl, st, NC, E); p_route<<<1, 32 * NC, 0, st>>>(p.rl, NC, p.ids, p.wE); P("router", st); const int nm = NC * NUSE;
+        // the GEMV needs a power of two: 3 sequences (24 experts) run as 16 + 8 (rows 16.. of activations / ids / output), not as 32 with 8 unused
+        auto egemv = [&](const QM& m, const Act& a, float* y, int pm) { if (NC != 3) { gemv(m, a, y, st, p.ids, nm, pm); return; } const size_t r = 16 >> (pm - 1), nsb = m.K / 32;
+            gemv(m, a, y, st, p.ids, 16, pm); gemv(m, Act{a.q + r * nsb * 4, a.s + r * nsb}, y + (size_t)16 * m.ks * m.N, st, p.ids + 16, 8, pm); };
+        egemv(l.gu, p.aM, p.yg, 4); P("experts gate+up", st); p_ffact<<<nm * 4, 128, 0, st>>>(p.yg, nm, p.aF.q, p.aF.s, 0); P("ffn act", st); egemv(l.dn, p.aF, p.yd, 1); P("experts down", st);
         gemvn<NC>(p, l.sg, p.aM, p.ysg, st); if (l.smerge) p_ffact<<<NC * 4, 128, 0, st>>>(p.ysg, NC, p.aS.q, p.aS.s, 0); else { gemvn<NC>(p, l.su, p.aM, p.ysu, st); p_ffact2<<<NC * 4, 128, 0, st>>>(p.ysg, p.ysu, NC, p.aS.q, p.aS.s, 0); } gemvn<NC>(p, l.sd, p.aS, p.ysd, st); p_dot<<<1, 128, 0, st>>>(p.mix, l.gsh, NC, p.gsh); P("shared expert", st);
         u = PUpd{p.yd, w.ident, p.wE, p.ysd, p.gsh, p.inj}; ko = 8; }
     upd(nullptr, nullptr); for (int c = 0; c < NC; c++) k_update_norm<<<HC, 512, 0, st>>>(p.X + c * HD, Upd{}, m.hgamma, m.eps, p.X + c * HD, nullptr, nullptr);

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstring>
 #include <algorithm>
+#include <type_traits>
 #define PGB_CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { printf("CUDA %s @%s:%d: %s\n", #x, __FILE__, __LINE__, cudaGetErrorString(e_)); exit(1); } } while (0)
 namespace pgb {
 static constexpr int R = 4;
@@ -90,8 +91,12 @@ template <class T> PGB_D void next_row(Frag<T>& f) {
     if constexpr (T::NE == 2) { f.e2.x = (f.e2.x >> 16) | (f.e2.y << 16); f.e2.y >>= 16; }
     if constexpr (T::NE == 4) { f.e4.x = f.e4.y; f.e4.y = f.e4.z; f.e4.z = f.e4.w; }
     if constexpr (T::HAS_SC) f.sc >>= 8; }
-template <class T, int BT>
-__global__ void __launch_bounds__(BT) k_gemv(const uint8_t* __restrict__ W, size_t stride, const int* __restrict__ ids, int nm,
+// IQ3S only: without a block-count hint ptxas stops at 96 registers and spills 3 values in the row loop. With it: 106 registers,
+// 4 instead of 5 blocks per SM, no spill, same bits, IQ3_S expert launches ~25% faster. Other types keep no hint (0):
+// any hint, even 1, changes ptxas's choices for them (IQ2_S and IQ2_XS would lose a block).
+template <class T> constexpr int gemv_minb() { return std::is_same<T, IQ3S>::value ? 4 : 0; }
+template <class T, int BT, int MB = gemv_minb<T>()>
+__global__ void __launch_bounds__(BT, MB) k_gemv(const uint8_t* __restrict__ W, size_t stride, const int* __restrict__ ids, int nm,
         const uint4* __restrict__ xq, const float* __restrict__ xs, int per_mat, const uint4* __restrict__ tg, float* __restrict__ y, int K, int N, int F, int ks) {
     typedef Lay<T> L; const int LN = 32 / F;   // lanes per row
     __shared__ uint4 st[T::TAB / 16]; __shared__ const uint8_t* bs[32];

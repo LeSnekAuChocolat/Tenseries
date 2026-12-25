@@ -27,14 +27,14 @@ build_llama() {
 INC="-I$L/ggml/include -I$L/ggml/src"
 SINC="-I$L/include -I$L/ggml/include -I$L/common -I$L/vendor -I$L/tools/server -I$L/tools/mtmd"
 
-compile() {   # NAME SM KERNEL_SOURCE SERVER_SOURCE COMMON_KERNELS DEFINES
+compile() {   # NAME SM KERNEL_SOURCE SERVER_SOURCE COMMON_KERNELS DEFINES [SECOND_SM: the common kernels also for these cards]
   local O="$U/obj/$1" nv="$NVCC -ccbin $CXX -O3 -std=c++17 -gencode arch=compute_$2,code=sm_$2 -Wno-deprecated-gpu-targets $6 $INC" p=() ok=1
   mkdir -p "$O"
   if [ -f "$O/.done" ] && [ -z "$(find "$U/common" "$U/backends/$1" "$U/build.sh" -newer "$O/.done" -type f | head -1)" ]; then return 0; fi     # nothing changed
   rm -f "$O/.done"; touch "$O/.start"; echo "building $1 ..."
   $nv -c "$U/$3" -o "$O/engine.o" > "$O/engine.log" 2>&1 & p+=($!)
   "$CXX" -O2 -std=c++17 $SINC -c "$U/$4" -o "$O/server.o" > "$O/server.log" 2>&1 & p+=($!)
-  for k in $5; do $nv -c "$U/common/$k.cu" -o "$O/$k.o" > "$O/$k.log" 2>&1 & p+=($!); done
+  for k in $5; do $nv ${7:+-gencode arch=compute_$7,code=sm_$7} -c "$U/common/$k.cu" -o "$O/$k.o" > "$O/$k.log" 2>&1 & p+=($!); done
   for x in "${p[@]}"; do wait "$x" || ok=0; done
   [ $ok = 1 ] || { grep -hE 'error' "$O"/*.log | head; echo "$1: build failed, see obj/$1/"; return 1; }
   mv "$O/.start" "$O/.done"; }
@@ -57,9 +57,10 @@ engine() {   # STEP NAME
   muse_sm60)  set -- "$1" muse_sm60 60 backends/muse_sm60/m1.cu common/server.cpp "$K" -DPE_NO_MAIN pe-muse-sm60 ;;
   muse_tp)    set -- "$1" muse_tp 60 backends/muse_tp/tp.cu common/server.cpp "$K" -DPE_NO_MAIN pe-muse-tp ;;
   qwen4_sm61) set -- "$1" qwen4_sm61 61 backends/qwen4_sm61/engine_qwen4.cu backends/qwen4_sm61/server.cpp "" "" pe-qwen4-sm61 ;;
+  # Cascade: a P100-class card may help with long prompts, so its common kernels are built for both kinds of cards
   cascade_sm61) set -- "$1" cascade_sm61 61 backends/cascade_sm61/engine_cascade.cu backends/cascade_sm61/server.cpp "$K" "" pe-cascade-sm61 ;;
   *) echo "unknown engine: $2"; return 1 ;; esac
-  if [ "$1" = compile ]; then compile "${@:2:6}"; else link "$2" "$6" "$8"; fi; }
+  if [ "$1" = compile ]; then local two=""; [ "$2" != cascade_sm61 ] || two=60; compile "${@:2:6}" "$two"; else link "$2" "$6" "$8"; fi; }
 
 [ $# -gt 0 ] || set -- muse_sm61 muse_sm60 muse_tp qwen4_sm61 cascade_sm61
 build_llama & W=$!
