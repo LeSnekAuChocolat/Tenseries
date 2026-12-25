@@ -227,6 +227,7 @@ static void scheduler() {
                 std::lock_guard<std::mutex> lk(g_slots_mu);
                 s.cache.keep_first(breuse);
                 pe::kv_trim(best, breuse);
+                if (s.ck_pos > breuse) s.ck_pos = -1;             // the checkpoint holds text that this request replaces: if the client leaves before a new one is taken, it must not count for the new tokens
                 s.r = r; s.done = breuse; s.gen = false; s.reused = breuse; s.t_admit = ggml_time_us();
             }
             try { s.gs = common_sampler_init(g_vm, r->params.sampling); }
