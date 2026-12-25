@@ -137,7 +137,6 @@ static bool gemm_small(const QMat& m, const ActIn& in, int T, float* y, cudaStre
         ActIn v = in; const size_t o = (size_t)c0 * in.K;
         v.xh0 = in.xh0 + o; v.xh14 = in.xh14 + o; v.xs0 = in.xs0 + c0; v.xs14 = in.xs14 + c0; v.asum = in.asum + o / 8;
         v.nc = std::min(G, T - c0);
-        if (v.nc == 3) v.nc = 4;   // (unused fourth column: inputs exist in the batch buffers, output row ignored)
         qmat_gemv(m, v, y + (size_t)c0 * m.N, st);
     }
     return true;

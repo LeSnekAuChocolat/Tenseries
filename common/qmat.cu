@@ -102,7 +102,7 @@ QMat qmat_upload(uint32_t type, const uint8_t* src, int K, int N, int nthreads) 
 }
 
 template <class T, int NC, int BT>
-static void launch_n(const QMat& m, const __half* xh, const float* xs, const float* asum, float* y, cudaStream_t st, uint32_t tkey_add = 0) {
+static void launch_n(const QMat& m, const __half* xh, const float* xs, const float* asum, float* y, cudaStream_t st, uint32_t tkey_add = 0, int nout = NC) {
     static int grid = 0;
     if (!grid) {
         int occ = 0, nsm = 0;
@@ -112,7 +112,7 @@ static void launch_n(const QMat& m, const __half* xh, const float* xs, const flo
     }
     const int need = (m.N / R + BT / 32 - 1) / (BT / 32);
     const Tables& tb = g_tables[tkey(m.type | tkey_add)];
-    gemvn<T, R, NC, BT><<<std::min(need, grid), BT, 0, st>>>(m.w, xh, xs, tb.grid, tb.scf, asum, y, m.K, m.N);
+    gemvn<T, R, NC, BT><<<std::min(need, grid), BT, 0, st>>>(m.w, xh, xs, tb.grid, tb.scf, asum, y, m.K, m.N, nout);
 }
 // many columns (5..16): weights dequantized once into registers, looped over the columns (gemvc)
 template <class T, int NC, int BT>
@@ -177,7 +177,7 @@ void qmat_gemv(const QMat& m, const ActIn& in, float* y, cudaStream_t st, float*
             else b256 = big || (w256 && !small_n) || (std::is_same<T, IQ3S>::value && m.K > 6656);
             (void)k_quant;
             if (nc == 2) { if (b256) launch_n<TN, 2, 256>(m, xh, xs, as, y, st, ka); else launch_n<TN, 2, 128>(m, xh, xs, as, y, st, ka); }
-            else if (nc <= 4) { if (b256) launch_n<TN, 4, 256>(m, xh, xs, as, y, st, ka); else launch_n<TN, 4, 128>(m, xh, xs, as, y, st, ka); }  // 3 slots run as 4
+            else if (nc <= 4) { if (b256) launch_n<TN, 4, 256>(m, xh, xs, as, y, st, ka, nc); else launch_n<TN, 4, 128>(m, xh, xs, as, y, st, ka, nc); }  // 3 columns run as 4, only 3 are stored
             else {
                 // 16 columns per launch where the table leaves room in shared memory, else 8 (IQ2_S, IQ2_XS)
                 constexpr bool fit16 = TN::GRID_BYTES + 16 * 2048 + 4 * TN::NSCF + 16 * 32 * 16 <= 48 * 1024;

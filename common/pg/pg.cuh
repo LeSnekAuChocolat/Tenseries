@@ -364,7 +364,7 @@ __global__ void __launch_bounds__(BT) gemv1(const uint8_t* __restrict__ Wt, cons
 #endif
 template <class T, int R, int NC, int BT>
 __global__ void __launch_bounds__(BT, (NC >= 4 ? PG_GN_MINB : 1)) gemvn(const uint8_t* __restrict__ Wt, const __half* __restrict__ xh, const float* __restrict__ xsg,
-        const uint4* __restrict__ grid_g, const float* __restrict__ scf_g, const float* __restrict__ asum, float* __restrict__ y, int K, int N) {
+        const uint4* __restrict__ grid_g, const float* __restrict__ scf_g, const float* __restrict__ asum, float* __restrict__ y, int K, int N, int nout) {   // columns >= nout are padding: computed, never stored (the memory behind the last real column may belong to someone else)
     constexpr int WB = BT / 32;
     __shared__ uint4 s_grid[T::GRID_BYTES / 16];
     __shared__ float s_scf[T::NSCF];
@@ -452,7 +452,7 @@ __global__ void __launch_bounds__(BT, (NC >= 4 ? PG_GN_MINB : 1)) gemvn(const ui
                 for (int c = 0; c < NC; c++) {
                     float v = acc[r][c];
                     for (int s = 16; s; s >>= 1) v += __shfl_xor_sync(0xffffffff, v, s);
-                    if (lane == 0) y[(size_t)c * N + g * R + r] = v * __ldg(xsg + c);
+                    if (lane == 0 && c < nout) y[(size_t)c * N + g * R + r] = v * __ldg(xsg + c);
                 }
         }
     }
