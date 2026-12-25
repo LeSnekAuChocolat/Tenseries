@@ -77,7 +77,7 @@ K="$("$TS" key)"
 ask "$K" qwen4-35b-a3b > "$W/out"; has "hello from qwen4-35b-a3b"; ask wrong qwen4 > "$W/out"; has "Invalid API Key"; ok "request with the key, none without"
 curl -s "$url/monitor" > "$W/out"; has "Tenseries monitor"; ok "monitor page"
 ss -ltn | grep -q "127.0.0.1:$PORT " || bad "listens on more than this computer"; ok "only reachable from this computer"
-ex "$TS" restart; has "Ready."; ex "$TS" status; has "ready"; has "50% of its 22 GB table"; ok "restart, status with the state of the table"
+ex "$TS" restart; has "Ready."; ex "$TS" status; has "ready"; has "50% of its 22 GB table"; V="$(cat "$U/VERSION")"; grep -qF "tenseries $V on" "$HOME"/.config/tenseries/logs/* 2>/dev/null || "$TS" logs 2>/dev/null | grep -qF "tenseries $V on" || bad "wrong version in the log"; ok "restart, status with the state of the table"
 kill -KILL "$(cat "$HOME/.config/tenseries/tenseries.pid")"; sleep 0.5; ex "$TS" start; has "Ready."; [ "$(pgrep -fc "^$HOME/.*bin/pe-")" = 1 ] || bad "old engine still running"; ok "start after a crash of the server"
 "$TS" stop > /dev/null; python3 -m http.server --bind 127.0.0.1 $((PORT+1)) > /dev/null 2>&1 & BP=$!; sleep 1.5
 ex "$TS" start; kill $BP; [ $RC != 0 ] || bad "engine port in use"; has "used by another program"; ok "clear message when an engine port is in use"
