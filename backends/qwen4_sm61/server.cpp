@@ -5,6 +5,7 @@
 // snapshot; snapshots are taken at chat message borders (after the system prompt, before the last message header) and every 16K tokens.
 // A prefix may come from any slot, also a busy one: agents with the same system prompt share it.
 // usage: qe-server MODEL [PORT=18095] [KV_POOL_TOKENS=614400, shared by all slots] [SLOTS=4]; env PE_SLOT_CTX (most tokens of one slot; default the whole pool), PE_NGRAM (n-gram GGUF), PE_API_KEY, PE_MODEL_NAME (comma list: aliases)
+#include "../../common/video.h"
 #include "engine_api.h"
 #include "../../common/cpu.h"
 #include "../../common/live.h"
@@ -36,7 +37,8 @@
 #include <vector>
 
 struct Request {
-    server_tokens prompt;
+    server_tokens prompt; int np = 0;   // np: its length; the scheduler replaces prompt once it is read, so other threads use np
+    std::shared_ptr<video::Hold> media;  // memory of its video frames
     task_params params;                 // sampling, n_predict, stop words, stream, response type
     std::atomic<bool> cancel{false};
     // scheduler -> handler
@@ -191,21 +193,23 @@ static int common_part(const server_tokens& a, const server_tokens& b) {   // ne
 }
 static void add_mark(Slot& s, int m) { auto i = std::lower_bound(s.marks.begin(), s.marks.end(), m); if (i == s.marks.end() || *i != m) s.marks.insert(i, m); }
 
-// Encoded images, newest last (the last 16 are kept, ~17 MB each at most). One encoding at a time, on its own thread
+// Encoded images and groups of video frames, newest last (512 MB, but at least the last 16). One encoding at a time, on its own thread
 struct Images {
     struct Item { std::string id; std::vector<float> emb; double ms = 0; std::atomic<bool> ready{false}; };
-    std::vector<std::shared_ptr<Item>> v; std::thread th; std::shared_ptr<Item> cur;
+    std::vector<std::shared_ptr<Item>> v; std::thread th; std::shared_ptr<Item> cur; const Request* who = nullptr;
     // the finished item, or nullptr while it is being encoded or waits for its turn. r keeps the chunk alive
     std::shared_ptr<Item> get(std::shared_ptr<Request> r, const mtmd_input_chunk* ch) {
         const std::string id = std::string(mtmd_input_chunk_get_id(ch)) + "/" + std::to_string(mtmd_input_chunk_get_n_tokens(ch));
         if (cur && cur->ready) { th.join(); cur.reset(); }
         for (size_t i = 0; i < v.size(); i++) if (v[i]->id == id) { auto x = v[i]; if (!x->ready) return nullptr; v.erase(v.begin() + i); v.push_back(x); return x; }
         if (cur) return nullptr;
-        auto x = std::make_shared<Item>(); x->id = id; v.push_back(x); if (v.size() > 16) v.erase(v.begin()); cur = x;
+        auto x = std::make_shared<Item>(); x->id = id; v.push_back(x); cur = x; who = r.get();
+        size_t b = 0; for (auto& i : v) if (i->ready) b += i->emb.size() * 4; while (v.size() > 16 && b > (512u << 20)) { if (v[0]->ready) b -= v[0]->emb.size() * 4; v.erase(v.begin()); }   // videos have many
         th = std::thread([x, r, ch] { cpu::rest(); const int64_t t0 = ggml_time_us(); if (mtmd_encode_chunk(g_mctx, ch) == 0) { const float* e = mtmd_get_output_embd(g_mctx); x->emb.assign(e, e + (size_t)mtmd_input_chunk_get_n_tokens(ch) * pe::n_embd()); }
             x->ms = (ggml_time_us() - t0) * 1e-3; x->ready = true; });
         return nullptr;
     }
+    void leave(const Request* r) { if (cur && who == r) { th.join(); cur.reset(); } }   // before the pixels of r go: its last picture may still be in work if r took over another slot's text
     void drop(const std::shared_ptr<Item>& x) { v.erase(std::remove(v.begin(), v.end(), x), v.end()); }
 };
 
@@ -230,7 +234,7 @@ static void join(std::vector<Slot>& slots, int c) {
     if (src < 0) return;
     if (!ensure_kv(slots, c, pos, src)) { s.alone = true; fprintf(stderr, "slot %d: no room to take over %d tokens from slot %d, reads on at %d\n", c, pos, src, s.done); return; }
     pe::resume(c, src, pos); pe::snapshot(c);
-    server_tokens keep = P.clone(); keep.keep_first(pos);
+    server_tokens keep = g_mctx ? video::slim(P, pos) : P.clone(); keep.keep_first(pos);
     { std::lock_guard<std::mutex> lk(s.r->mu); s.r->stats.n_prompt_cached = pos; s.r->stats.n_prompt_processed = n - pos; }
     { std::lock_guard<std::mutex> lk(g_slots_mu); s.cache = std::move(keep); s.done = s.reused = pos; }
     fprintf(stderr, "slot %d: took over %d tokens from slot %d\n", c, pos, src);
@@ -295,7 +299,7 @@ static void scheduler() {
             pe::resume(dst, src, pos);
             if (pos >= 256) pe::snapshot(dst);   // restore point where this turn starts: the next request may change everything after it (edited or retried message)
             Slot& s = slots[dst];
-            server_tokens keep = r->prompt.clone(); keep.keep_first(pos);
+            server_tokens keep = g_mctx ? video::slim(r->prompt, pos) : r->prompt.clone(); keep.keep_first(pos);
             s.marks.clear();
             int first = -1, last = -1, seen = 0, sys = -1;   // sys: end of the system messages (Qwen4's template puts a short one of its own before the client's)
             for (int i = 0; i < n; i++) if (r->prompt[i] == g_im_start) { if (++seen == 2) first = i; last = i; if (seen > 1 && sys < 0 && (i + 1 >= n || r->prompt[i + 1] != g_system)) sys = i; }
@@ -358,7 +362,7 @@ static void scheduler() {
                 fprintf(stderr, "slot %d: image of %d tokens, encoder %.0f ms, prompt %.0f ms\n", c, nt, en->ms, (ggml_time_us() - t1) * 1e-3);
                 dec_budget = (ggml_time_us() - t1) * 1e-6 * DEC_SHARE / (1 - DEC_SHARE); worked = true;
                 if (std::find(s.marks.begin(), s.marks.end(), s.done + nt) != s.marks.end()) pe::snapshot(c);
-                std::lock_guard<std::mutex> lk(g_slots_mu); s.cache.push_back(ch.get()); s.done += nt; break;   // the chat template always puts text after an image
+                std::lock_guard<std::mutex> lk(g_slots_mu); s.cache.push_back_placeholder(ch.get()); s.done += nt; break;   // the chat template always puts text after an image
             }
             int e = std::min(n, s.done + (any_gen ? std::min(PB, PB_SHARED) : PB));
             bool mark = false;
@@ -382,6 +386,7 @@ static void scheduler() {
                     std::vector<int> o(NK); std::iota(o.begin(), o.end(), 0); std::sort(o.begin(), o.end(), [&](int a, int b) { return cv[a] > cv[b]; }); double z = 0; for (int i : o) z += exp((double)cv[i] - cv[o[0]]);
                     FILE* h = fopen(f, "a"); for (int i = 0; i < 20; i++) fprintf(h, "%d:%.4f ", ct[o[i]], (double)cv[o[i]] - cv[o[0]] - log(z)); fprintf(h, "\n"); fclose(h); }
                 { std::lock_guard<std::mutex> lk(g_slots_mu); s.t_gen = ggml_time_us(); s.gen = true; } kv_rank(s, 2);
+                if (P.n_media()) { images.leave(s.r.get()); auto t = video::slim(P, P.size()); { std::lock_guard<std::mutex> lk(g_slots_mu); std::swap(s.r->prompt, t); } t = server_tokens(); s.r->media.reset(); }   // the pixels are not needed any more
                 if (s.gs) { if (!next_gs(s, cv.data(), ct.data(), NK, 0)) break; }
                 else s.last = sample_cand(std::vector<float>(cv.begin(), cv.begin() + NK), ct.data(), NK, s.r->params.sampling, {}, s.rng);
                 push_tok(s, s.last);
@@ -518,9 +523,9 @@ static void run_completion(const httplib::Request& req, httplib::Response& res, 
         f->stats = r->stats;
         f->truncated = false;
         f->n_decoded = (int32_t)r->toks.size();
-        f->n_prompt_tokens = (int32_t)r->prompt.size();
+        f->n_prompt_tokens = (int32_t)r->np;
         f->n_prompt_tokens_cache = (int32_t)r->stats.n_prompt_cached;
-        f->n_tokens_cached = (int32_t)(r->prompt.size() + r->toks.size());
+        f->n_tokens_cached = (int32_t)(r->np + r->toks.size());
         f->has_new_line = fw->text.find('\n') != std::string::npos;
         f->stopping_word = fw->stopping_word;
         f->stop = fw->stop();
@@ -540,7 +545,7 @@ static void run_completion(const httplib::Request& req, httplib::Response& res, 
         p->is_begin = begin;
         if (!begin) { p->content = chunk; p->tokens = toks; }
         p->n_decoded = (int32_t)r->toks.size();
-        p->n_prompt_tokens = (int32_t)r->prompt.size();
+        p->n_prompt_tokens = (int32_t)r->np;
         p->n_prompt_tokens_cache = (int32_t)r->stats.n_prompt_cached;
         p->post_sampling_probs = false;
         p->verbose = false;
@@ -638,7 +643,7 @@ int main(int argc, char** argv) { cpu::rest();
     }
     C.chat.use_jinja = true; C.chat.prefill_assistant = true; C.chat.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
     C.chat.tmpls = common_chat_templates_init(vm, "");
-    C.chat.allow_image = g_mctx && mtmd_support_vision(g_mctx); C.chat.allow_audio = false; C.chat.allow_video = false;
+    C.chat.allow_image = g_mctx && mtmd_support_vision(g_mctx); C.chat.allow_audio = false; C.chat.allow_video = g_mctx && video::supported(g_mctx);
     C.chat.enable_thinking = true;
     std::thread sched([] { cpu::main_thread(); scheduler(); }); sched.detach();
 
@@ -679,7 +684,7 @@ int main(int argc, char** argv) { cpu::rest();
     srv.Get("/props", [&C](const httplib::Request&, httplib::Response& res) {
         send_json(res, json{ {"model_alias", g_model_name}, {"total_slots", pe::max_slots()},
                              {"default_generation_settings", { {"n_ctx", pe::n_ctx()} }}, {"kv_pool_tokens", pe::kv_pool_tokens()}, {"kv_free_tokens", pe::kv_free_tokens()},
-                             {"modalities", { {"vision", C.chat.allow_image}, {"audio", false} }},
+                             {"modalities", { {"vision", C.chat.allow_image}, {"audio", false} }}, {"media_marker", get_media_marker()},
                              {"chat_template", common_chat_templates_source(C.chat.tmpls.get())}, {"build_info", "tenseries"} });
     });
     srv.Get("/slots", [](const httplib::Request&, httplib::Response& res) {
@@ -705,7 +710,8 @@ int main(int argc, char** argv) { cpu::rest();
             json data = oaicompat_chat_params_parse(g_vocab, body, C.chat, files, session, true);
             if (!files.empty() && !g_mctx) throw std::invalid_argument("image input needs the server started with an mmproj");
             r = std::make_shared<Request>();
-            r->prompt = tokenize_chat_prompt(g_vocab, g_mctx, session, files, false, mtmd_helper_init_opt_default());
+            video::Load media(g_mctx, [&req] { return req.is_connection_closed(); });
+            r->prompt = media.run([&] { return tokenize_chat_prompt(g_vocab, g_mctx, session, files, false, media.opt()); }); r->np = (int)r->prompt.size(); r->media = media.hold();
             r->params = server_schema::eval_llama_cmpl_schema(g_vocab, g_params, g_bias_eog, data);
             if (session.has_template()) {
                 session.apply_sampling(r->params.sampling);
@@ -725,7 +731,8 @@ int main(int argc, char** argv) { cpu::rest();
             json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
             std::vector<raw_buffer> files; common_chat_session session;
             json data = oaicompat_chat_params_parse(g_vocab, body, C.chat, files, session, true);
-            auto toks = tokenize_chat_prompt(g_vocab, g_mctx, session, files, false, mtmd_helper_init_opt_default(), true);
+            video::Load media(g_mctx, [&req] { return req.is_connection_closed(); });
+            auto toks = media.run([&] { return tokenize_chat_prompt(g_vocab, g_mctx, session, files, false, media.opt(), true); });
             send_json(res, json{ {"input_tokens", (int)toks.size()} });
         } catch (const std::exception& e) { send_error(res, e.what(), ERROR_TYPE_INVALID_REQUEST); }
     });
@@ -735,10 +742,11 @@ int main(int argc, char** argv) { cpu::rest();
         try {
             json data = json::parse(req.body);
             if (!data.contains("prompt")) throw std::invalid_argument("\"prompt\" is required");
-            auto inputs = tokenize_input_prompts(g_vocab, g_mctx, data.at("prompt"), true, true, mtmd_helper_init_opt_default());
+            video::Load media(g_mctx, [&req] { return req.is_connection_closed(); });
+            auto inputs = media.run([&] { return tokenize_input_prompts(g_vocab, g_mctx, data.at("prompt"), true, true, media.opt()); });
             if (inputs.size() != 1) throw std::invalid_argument("one prompt per request");
             r = std::make_shared<Request>();
-            r->prompt = std::move(inputs[0]);
+            r->prompt = std::move(inputs[0]); r->np = (int)r->prompt.size(); r->media = media.hold();
             r->params = server_schema::eval_llama_cmpl_schema(g_vocab, g_params, g_bias_eog, data);
         } catch (const std::exception& e) { send_error(res, e.what(), ERROR_TYPE_INVALID_REQUEST); return; }
         run_completion(req, res, r, common_chat_session(), rt);

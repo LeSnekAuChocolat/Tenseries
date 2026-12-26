@@ -1,0 +1,8 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+# Never add dash, hls or concat to -format_whitelist: they open other files and addresses, and the DASH reader ignores -protocol_whitelist (tested with ffmpeg 6.1.1)
+# The server calls the real ffprobe only through this: uploaded files may be nothing but video containers or WebP, and may not open other files or addresses.
+# MKV and WebM know only the length of the whole file, which the library does not ask for: it is added, and used if the video track has none
+# Limits, whatever the file says: 4 GB of address space (8K needs 2.5 GB with 4 threads), 60 seconds of time, 1200 of processor time (holds even if "timeout" itself is killed)
+ulimit -v 4000000; ulimit -t 1200
+timeout -k 5 60 ffprobe -protocol_whitelist cache,pipe -format_whitelist mov,matroska,avi,webp,webp_pipe -threads 4 -show_entries format=duration "$@" | awk -F= '$1 != "duration" || ($2 != "N/A" && !n++)'

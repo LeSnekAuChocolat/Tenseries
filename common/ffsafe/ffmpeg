@@ -1,0 +1,7 @@
+#!/bin/sh
+# SPDX-License-Identifier: MPL-2.0
+# Never add dash, hls or concat to -format_whitelist: they open other files and addresses, and the DASH reader ignores -protocol_whitelist (tested with ffmpeg 6.1.1)
+# The server calls the real ffmpeg only through this: uploaded files may be nothing but video containers or WebP, and may not open other files or addresses
+# Limits, whatever the file says: 4 GB of address space (8K needs 2.5 GB with 4 threads), 300 (PE_VIDEO_READ_S) seconds of time, 1200 of processor time (holds even if "timeout" itself is killed)
+ulimit -v 4000000; ulimit -t 1200
+exec timeout -k 5 "${PE_VIDEO_READ_S:-300}" ffmpeg -protocol_whitelist cache,pipe -format_whitelist mov,matroska,avi,webp,webp_pipe -threads 4 "$@"

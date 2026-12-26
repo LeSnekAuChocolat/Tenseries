@@ -40,7 +40,7 @@ An engine is a program in `bin/`:
 - `pe-cascade-sm61`: `MODEL PORT POOL_TOKENS SLOTS`
 - `pe-nemo-sm61`: `MODEL PORT POOL_TOKENS SLOTS [MMPROJ]`, with the chat template in the variable `PE_CHAT_TEMPLATE`. It counts which experts are used most (`~/.local/state/tenseries/`, or `PE_USAGE_FILE`) and puts those on the card at the next start
 
-Video is decoded by the programs `ffmpeg` and `ffprobe` of the system, only through the two scripts in `bin/ffsafe/`. They allow nothing but video containers and WebP, and no other files or addresses. `PE_VIDEO_MAX_S` (default 600) and `PE_VIDEO_MAX_MB` (default 1024) limit the length and the memory for the pictures.
+Video is decoded by the programs `ffmpeg` and `ffprobe` of the system, only through the two scripts in `bin/ffsafe/`. They allow nothing but video containers and WebP, and no other files or addresses. `PE_VIDEO_MAX_S` (default 600) limits the length, `PE_VIDEO_MAX_MB` (default 4096) the memory for the pictures of all requests together, and `PE_VIDEO_READ_S` (default 300) the time for reading one video.
 
 Options are environment variables, listed in the catalog. Not in the catalog, for Cascade 3 only: `PE_HELPERS=1`, `PE_HELPERS_OF` and `PE_HELPERS_PORT` (cards that help to read long prompts; the front server sets them when the deployment has `"helpers": true`, and `CUDA_VISIBLE_DEVICES` then lists the helper cards after the own one) and `PE_GX` (experts with at most this many tokens use another kernel in short prompts, default 4, 0 = off). `GET /health` reports the state. SIGTERM ends the engine.
 
