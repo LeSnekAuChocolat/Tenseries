@@ -4,7 +4,7 @@
 import json, os, signal, sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 assert os.path.exists(sys.argv[1]), sys.argv
-if "qwen4" in sys.argv[0]: assert os.path.exists(os.environ["PE_NGRAM"])
+if "qwen4" in sys.argv[0]: assert os.path.exists(os.environ["PE_NGRAM"]) and os.path.exists(os.environ["PE_DRAFT_DIR"] + "/head.safetensors")
 class H(BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def out(self, o):

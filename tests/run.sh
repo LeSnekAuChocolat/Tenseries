@@ -24,7 +24,7 @@ ex() { set +e; "$@" > "$W/out" 2>&1 < /dev/null; RC=$?; set -e; }       # run, k
 mkdir -p "$HOME" "$W/fake" "$W/$N/bin"; cp "$U/tests/fake/nvidia-smi" "$W/fake/"
 cp -r "$U"/{tenseries,VERSION,control} "$W/$N/"; for b in pe-muse-sm61 pe-muse-sm60 pe-muse-tp pe-qwen4-sm61 pe-cascade-sm61 pe-nemo-sm61; do      # the wrapper lets the stand-in show up under its own name, like a real engine
   cp "$U/tests/fake/engine" "$W/$N/bin/$b.py"; printf '#!/bin/bash\nexec -a "$0" "$(command -v python3)" "$0.py" "$@"\n' > "$W/$N/bin/$b"; chmod +x "$W/$N/bin/$b"; done
-mkdir "$W/$N/bin/ffsafe"
+mkdir "$W/$N/bin/ffsafe"; mkdir -p "$W/$N/heads/qwen4-35b-a3b"; echo x > "$W/$N/heads/qwen4-35b-a3b/head.safetensors"
 # tiny model files, same names and folders as the real ones
 python3 - "$W" "$N" <<'PY'
 import hashlib, json, os, sys

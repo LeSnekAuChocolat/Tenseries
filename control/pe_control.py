@@ -437,6 +437,10 @@ class Deployment:
                 del env[k]
         env.update(b.get("env", {}))
         env.update(m.get("env", {}))
+        head = os.path.join(os.path.dirname(BIN), "heads", m["id"])     # trained helper of "Guess the next word", part of the release package; an own one comes first
+        own = os.path.expanduser(f"~/.local/state/tenseries/heads/{m['id']}/head.safetensors")
+        if os.path.exists(os.path.join(head, "head.safetensors")) and not os.path.exists(own):
+            env["PE_DRAFT_DIR"] = head
         env.update({"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": ",".join(map(str, self.spec["gpus"])),
                     "PE_API_KEY": self.key, "PE_MODEL_NAME": m["aliases"][0], "PE_ENGINE_NAME": f"tenseries {b['id']}", "PE_MODEL_ALIASES": ",".join(m["aliases"])})
         for k, v in (self.spec.get("options") or {}).items():
