@@ -139,6 +139,9 @@ struct Slot {
     std::mt19937 rng;
     common_sampler* gs = nullptr; // set for constrained requests
     int64_t last_use = 0;
+    int np = 0;                   // length of the latest prompt
+    bool look = false;            // look once more what the others have read, before the next batch
+    bool alone = false;           // no room for a copy: reads its prompt itself, without waiting for a partner
     int reused = 0; int64_t t_admit = 0, t_gen = 0;   // for the monitor (live.h)
 };
 static std::mutex g_slots_mu;     // guards the /slots view
@@ -175,7 +178,16 @@ static bool next_gs(Slot& s, const float* v, const int* t, int n, int row) {
 }
 
 static std::atomic<float> g_tps{1300.f};           // measured prefill speed
-static llama_token g_im_start = -1;
+static llama_token g_im_start = -1, g_system = -1;   // g_system: the role name "system", if it is one token
+
+// Agents with the same start. JOIN: fewer common tokens than this are not worth a wait or a copy
+enum { JOIN = 1024 };
+static int common_part(const server_tokens& a, const server_tokens& b) {   // never ends inside an image; the last token of b is always left to read
+    int c = std::min((int)a.get_common_prefix(b), (int)b.size() - 1);
+    while (c > 0 && b[c] == LLAMA_TOKEN_NULL && b[c - 1] == LLAMA_TOKEN_NULL) c--;
+    return std::max(c, 0);
+}
+static void add_mark(Slot& s, int m) { auto i = std::lower_bound(s.marks.begin(), s.marks.end(), m); if (i == s.marks.end() || *i != m) s.marks.insert(i, m); }
 
 // Encoded images, newest last (the last 16 are kept, ~17 MB each at most). One encoding at a time, on its own thread
 struct Images {
@@ -208,6 +220,19 @@ static bool ensure_kv(std::vector<Slot>& slots, int c, int ntok, int keep = -1) 
 }
 // tokens kept in reserve per running request for what it will write; more is taken from the pool as needed
 static const int KV_RESERVE = getenv("PE_KV_RESERVE") ? atoi(getenv("PE_KV_RESERVE")) : 4096;
+// before a prompt is read (on): take over what another slot has meanwhile read of the same text, if that is further
+static void join(std::vector<Slot>& slots, int c) {
+    Slot& s = slots[c]; auto& P = s.r->prompt; const int n = (int)P.size(); int src = -1, pos = s.done + JOIN - 1;
+    for (int i = 0; i < (int)slots.size(); i++) if (i != c && (int)slots[i].cache.size() > pos) {
+        const int u = pe::resume_pos(i, common_part(slots[i].cache, P), (int)slots[i].cache.size()); if (u > pos) { pos = u; src = i; } }
+    if (src < 0) return;
+    if (!ensure_kv(slots, c, pos, src)) { s.alone = true; fprintf(stderr, "slot %d: no room to take over %d tokens from slot %d, reads on at %d\n", c, pos, src, s.done); return; }
+    pe::resume(c, src, pos); pe::snapshot(c);
+    server_tokens keep = P.clone(); keep.keep_first(pos);
+    { std::lock_guard<std::mutex> lk(s.r->mu); s.r->stats.n_prompt_cached = pos; s.r->stats.n_prompt_processed = n - pos; }
+    { std::lock_guard<std::mutex> lk(g_slots_mu); s.cache = std::move(keep); s.done = s.reused = pos; }
+    fprintf(stderr, "slot %d: took over %d tokens from slot %d\n", c, pos, src);
+}
 static int kv_claim(size_t n) { return pe::kv_need(std::min((int)n + 1 + KV_RESERVE, pe::n_ctx())); }
 
 static void scheduler() {
@@ -221,6 +246,7 @@ static void scheduler() {
     { std::lock_guard<std::mutex> lk(g_slots_mu); g_slots = &slots; }
     std::vector<float> cv((size_t)4 * NK); std::vector<int> ct((size_t)4 * NK);
     int rr = 0; double dec_budget = 0;
+    std::vector<std::vector<int>> same(S, std::vector<int>(S, 0));   // common start of the prompts that two slots are working on
     for (;;) {
         for (;;) {   // admit queued requests into free slots
             int nfree = 0; for (auto& s : slots) nfree += !s.r;
@@ -245,15 +271,18 @@ static void scheduler() {
                 r->done = true; r->cv.notify_all(); continue;
             }
             // longest reusable prefix over all slots; a free slot is preferred as its source (no copy)
-            int src = -1, pos = 0;
+            int src = -1, pos = 0, part = 0, com = 0;   // part: where it parts from the most similar conversation, com: from the source
             for (int c = 0; c < S; c++) {
                 const int len = (int)slots[c].cache.size(); if (!len) continue;
-                const int u = pe::resume_pos(c, std::min((int)slots[c].cache.get_common_prefix(r->prompt), n - 1), len);
-                if (u > pos || (u == pos && u > 0 && slots[src].r && !slots[c].r)) { pos = u; src = c; }
+                const int cp = common_part(slots[c].cache, r->prompt), u = pe::resume_pos(c, cp, len); part = std::max(part, cp);
+                if (u > pos || (u == pos && u > 0 && slots[src].r && !slots[c].r)) { pos = u; src = c; com = cp; }
             }
             int dst = -1;   // least recently used free slot (empty ones have last_use 0) ...
             for (int c = 0; c < S; c++) if (!slots[c].r && (dst < 0 || slots[c].last_use < slots[dst].last_use)) dst = c;
-            if (src >= 0 && !slots[src].r && pos * 2 >= (int)slots[src].cache.size()) dst = src;   // ... or the source itself, unless most of its conversation would be lost
+            if (src >= 0 && !slots[src].r) {   // ... or the source itself, if the request goes on with its conversation or little of it is lost
+                const int L = (int)slots[src].cache.size(), np = std::min(slots[src].np, L); const bool empty = slots[dst].cache.size() == 0;
+                if (com >= np - 8 || (empty ? L - pos <= 256 : np - pos <= JOIN)) dst = src;
+            }
             if (!pos) src = dst;
             pe::kv_use(dst, 1);
             if (dst != src) {   // a copy: the slot's old content goes first, then other idle slots; without room for a copy an idle source is used itself
@@ -266,17 +295,20 @@ static void scheduler() {
             Slot& s = slots[dst];
             server_tokens keep = r->prompt.clone(); keep.keep_first(pos);
             s.marks.clear();
-            int first = -1, last = -1, seen = 0;
-            for (int i = 0; i < n; i++) if (r->prompt[i] == g_im_start) { if (++seen == 2) first = i; last = i; }
+            int first = -1, last = -1, seen = 0, sys = -1;   // sys: end of the system messages (Qwen4's template puts a short one of its own before the client's)
+            for (int i = 0; i < n; i++) if (r->prompt[i] == g_im_start) { if (++seen == 2) first = i; last = i; if (seen > 1 && sys < 0 && (i + 1 >= n || r->prompt[i + 1] != g_system)) sys = i; }
             for (int m = 16384; m < n; m += 16384) { int q = m; while (q > 0 && r->prompt[q] == LLAMA_TOKEN_NULL && r->prompt[q - 1] == LLAMA_TOKEN_NULL) q--; if (q > pos) s.marks.push_back(q); }   // never inside an image
-            if (first >= 256) s.marks.push_back(first);
+            if (first >= 256 && (sys == first || sys >= first + JOIN)) s.marks.push_back(first);
+            if (sys >= 256) s.marks.push_back(sys);
+            if (part > pos + JOIN && std::none_of(s.marks.begin(), s.marks.end(), [&](int m) { return m <= part && m > part - 256; })) s.marks.push_back(part);   // the next agent with this start finds it
             if (last > 0) s.marks.push_back(last);
             if (!seen && n - pos >= 1024 && r->prompt[n - 32] != LLAMA_TOKEN_NULL && r->prompt[n - 33] != LLAMA_TOKEN_NULL) s.marks.push_back(n - 32);   // raw prompt: just before its end
-            std::sort(s.marks.begin(), s.marks.end());
+            std::sort(s.marks.begin(), s.marks.end()); s.marks.erase(std::unique(s.marks.begin(), s.marks.end()), s.marks.end());
+            for (int c = 0; c < S; c++) if (c != dst && slots[c].r && !slots[c].gen) same[dst][c] = same[c][dst] = std::min(common_part(slots[c].r->prompt, r->prompt), (int)slots[c].r->prompt.size() - 1);
             {
                 std::lock_guard<std::mutex> lk(g_slots_mu);
                 s.cache = std::move(keep);
-                s.r = r; s.done = pos; s.gen = false; s.reused = pos; s.t_admit = ggml_time_us();
+                s.r = r; s.np = n; s.alone = false; s.look = true; s.done = pos; s.gen = false; s.reused = pos; s.t_admit = ggml_time_us();
             }
             const uint32_t seed = r->params.sampling.seed;
             s.rng.seed(seed != LLAMA_DEFAULT_SEED ? seed : (uint32_t)std::random_device{}());
@@ -294,12 +326,20 @@ static void scheduler() {
             fprintf(stderr, "KV pool: prompt of %zu tokens put back into the queue at %d\n", s.r->prompt.size(), s.done);
             { std::lock_guard<std::mutex> lk(s.r->mu); s.r->stats = server_slot_stats(); }   // its timer cannot be started twice
             { std::lock_guard<std::mutex> lk(g_mu); g_queue.push_front(s.r); } kv_rank(s, 0); if (s.gs) { common_sampler_free(s.gs); s.gs = nullptr; } std::lock_guard<std::mutex> lk(g_slots_mu); s.r.reset(); s.gen = false; s.last_use = ggml_time_us(); };
+        // two prompts with the same start: the one that is further (or came first) reads it, the other one waits for the restore point at its end.
+        // Decided anew each time, so nobody waits for a request that was cancelled, put back or has passed that point
+        std::vector<char> held(S, 0);
+        for (int c = 0; c < S; c++) for (int t = 0; t < S; t++) { Slot &s = slots[c], &l = slots[t]; if (c == t || !s.r || s.gen || s.alone || !l.r || l.gen) continue;
+            const int q = same[c][t]; if (l.done >= q || q - s.done < JOIN || l.done < s.done || (l.done == s.done && (l.t_admit > s.t_admit || (l.t_admit == s.t_admit && t > c)))) continue;
+            held[c] = 1; s.look = true; add_mark(l, q); }
         // one prompt batch for one request (round robin), unless decoding still has time left from the last batch
         if (!any_gen || dec_budget <= 0) for (int k = 0; k < S; k++) {
             const int c = (rr + k) % S;
             Slot& s = slots[c];
-            if (!s.r || s.gen) continue;
+            if (!s.r || s.gen || held[c]) continue;
             rr = c + 1;
+            if (s.look && !s.alone) join(slots, c);
+            s.look = false;
             auto& P = s.r->prompt;
             const int n = (int)P.size();
             if (P[s.done] == LLAMA_TOKEN_NULL) {   // image: encoded by a thread of its own while the other slots go on, then its embeddings go in like a prompt batch
@@ -314,6 +354,7 @@ static void scheduler() {
                 const int64_t t2 = ggml_time_us(); pe::prefill_image(c, en->emb.data(), rel.data(), nt, s.done); live::prefill(nt, ggml_time_us() - t2);
                 fprintf(stderr, "slot %d: image of %d tokens, encoder %.0f ms, prompt %.0f ms\n", c, nt, en->ms, (ggml_time_us() - t1) * 1e-3);
                 dec_budget = (ggml_time_us() - t1) * 1e-6 * DEC_SHARE / (1 - DEC_SHARE); worked = true;
+                if (std::find(s.marks.begin(), s.marks.end(), s.done + nt) != s.marks.end()) pe::snapshot(c);
                 std::lock_guard<std::mutex> lk(g_slots_mu); s.cache.push_back(ch.get()); s.done += nt; break;   // the chat template always puts text after an image
             }
             int e = std::min(n, s.done + (any_gen ? std::min(PB, PB_SHARED) : PB));
@@ -578,7 +619,7 @@ int main(int argc, char** argv) { cpu::rest();
     if (!vm) { fprintf(stderr, "vocab load failed\n"); return 1; }
     g_vocab = llama_model_get_vocab(vm); g_vm = vm;
     for (int t = 0; t < llama_vocab_n_tokens(g_vocab); t++) if (llama_vocab_is_eog(g_vocab, t)) g_bias_eog.push_back({t, -INFINITY});
-    { llama_token t[8]; if (llama_tokenize(g_vocab, "<|im_start|>", 12, t, 8, false, true) == 1) g_im_start = t[0]; if (llama_tokenize(g_vocab, "<tool_call>", 11, t, 8, false, true) == 1) g_tool_call = t[0]; }
+    { llama_token t[8]; if (llama_tokenize(g_vocab, "<|im_start|>", 12, t, 8, false, true) == 1) g_im_start = t[0]; if (llama_tokenize(g_vocab, "system", 6, t, 8, false, false) == 1) g_system = t[0]; if (llama_tokenize(g_vocab, "<tool_call>", 11, t, 8, false, true) == 1) g_tool_call = t[0]; }
     if (!pe::init(argv[1], ctx, getenv("PE_SLOT_CTX") ? atoi(getenv("PE_SLOT_CTX")) : 0, nslots)) { fprintf(stderr, "engine init failed\n"); return 1; }
     static const std::string marker = get_media_marker();
     if (argc > 5 && argv[5][0]) {   // vision encoder, on the engine's card
