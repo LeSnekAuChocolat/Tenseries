@@ -279,9 +279,9 @@ static void scheduler() {
             if (src >= 0 && !slots[src].r) {
                 const int L = (int)slots[src].cache.size(), P = std::min(slots[src].np, L); const bool goes_on = u.common >= P - 8;   // its whole latest prompt is in the new one (the answer often comes back shortened)
                 const bool empty = best >= 0 && slots[best].cache.size() == 0;
-                if (goes_on || u.n <= 256 || (empty ? L - u.common <= 256 : P - u.common <= 1024)) best = src;
+                if (goes_on || (empty ? L - u.common <= 256 : P - u.common <= 1024)) best = src;
             }
-            if (src != best && u.n <= 256) { src = best; u = reusable(slots[best], r->prompt); }   // not worth a copy
+            if (src != best && u.n <= 64) { src = best; u = reusable(slots[best], r->prompt); }   // not worth a copy
             kv_rank(slots[best], 1);                                  // before pages are mapped: an idle slot's pages would be the first to leave the card
             if (src != best && !ensure_kv(slots, best, u.n, src)) {   // no room for a copy: an idle source is used itself
                 pe::kv_trim(best, (int)slots[best].cache.size());
