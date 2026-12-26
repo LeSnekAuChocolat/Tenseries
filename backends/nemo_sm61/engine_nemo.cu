@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MPL-2.0 */ // engine_nemo.cu - the pe:: engine API (engine_api.h) on top of engine.cuh. Settings besides those of engine.cuh:
-//   PE_EXP_MB        experts on the card, MB (default: what is left beside weights, context pool and buffers, minus PE_VRAM_MARGIN_MB=300)
+//   PE_EXP_MB        experts on the card, MB (default: what is left beside weights, context pool and buffers, minus PE_VRAM_MARGIN_MB=330)
 //   PE_USAGE_FILE    expert counts, read at the start and saved (default ~/.local/state/tenseries/MODELFILE.usage; "-": none)
 //   PE_PROMOTE=1     most experts moved to the card between two decode steps (0: the placement of the start stays)
 #include "engine.cuh"

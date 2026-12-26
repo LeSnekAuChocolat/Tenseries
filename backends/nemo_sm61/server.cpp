@@ -658,7 +658,7 @@ int main(int argc, char** argv) { cpu::rest();
     srv.Get("/props", [&C](const httplib::Request&, httplib::Response& res) {
         send_json(res, json{ {"model_alias", g_model_name}, {"total_slots", pe::max_slots()},
                              {"default_generation_settings", { {"n_ctx", pe::n_ctx()} }}, {"kv_pool_tokens", pe::kv_pool_tokens()}, {"kv_free_tokens", pe::kv_free_tokens()},
-                             {"modalities", { {"vision", C.chat.allow_image}, {"audio", false} }},
+                             {"modalities", { {"vision", C.chat.allow_image}, {"audio", false} }}, {"media_marker", get_media_marker()},
                              {"chat_template", common_chat_templates_source(C.chat.tmpls.get())}, {"build_info", "tenseries"} });
     });
     srv.Get("/slots", [](const httplib::Request&, httplib::Response& res) {
