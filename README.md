@@ -105,7 +105,7 @@ Apps for the Anthropic API use the address `http://127.0.0.1:18100` without `/v1
 
 ### Images and video
 
-Images work as in the OpenAI API: a part `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` in the message. Video works the same way with `video_url`, for example `{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}`. MP4, MOV, WebM, MKV and AVI are accepted, up to 10 minutes. Only the pictures are used, not the sound. Long videos in high resolution need a lot of memory: Muse Glimmer takes about 80 seconds of Full HD, Qwen4 more, because it makes the pictures smaller first. If several videos arrive at the same time, some of them wait.
+Images work as in the OpenAI API: a part `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` in the message. Video works the same way with `video_url`, for example `{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}`. MP4, MOV, WebM, MKV and AVI are accepted, up to 10 minutes. Only the pictures are used, not the sound. Long videos in high resolution need a lot of memory: Muse Glimmer takes about 80 seconds of Full HD, Qwen4 more, because it makes the pictures smaller first. Qwen4 is also much faster with video: it answered most questions about our short test videos in 3 to 6 seconds. Muse Glimmer needed 13 to 36 seconds on two cards or one P100, and 24 to 72 on a P6000. If several videos arrive at the same time, some of them wait.
 
 ### Other computers in the network
 
