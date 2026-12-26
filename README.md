@@ -132,6 +132,7 @@ Our own measurements, in tokens per second. "Reading" is the processing of your 
 | --- | --- | --- | --- | --- |
 | P6000, Qwen4 35B-A3B | about 1600 (30,000-token prompt) | about 94 with a short prompt, about 86 after 30,000 tokens | about 152 | about 177 |
 | P6000, Cascade 3 30B-A3B | about 1760 (10,000-token prompt), about 1330 (32,000) | about 110 with a short prompt, about 92 after 32,000 tokens | about 216 | about 252 |
+| P6000, NemoChonk Nano 95B-A7B | about 690 (7,900-token prompt), about 650 (29,000) | about 40 with a short prompt, about 37 after 29,000 tokens | not measured | about 74 |
 | GP100 + P100, Muse Glimmer 1.5 30B | about 445 (6,400-token prompt), about 425 (30,000) | about 46 | about 87 | about 97 |
 | P6000, Muse Glimmer 1.5 30B | about 200 (35,000-token prompt) | about 26 | about 49 | about 52 |
 | One P100 16 GB, Muse Glimmer 1.5 30B | about 240 (8,000-token prompt) | about 31 | about 54 | about 57 |
@@ -140,6 +141,8 @@ Our own measurements, in tokens per second. "Reading" is the processing of your 
 **Several agents with the same long system prompt (Muse Glimmer):** with about 8,900 shared tokens on two cards, the second agent starts to answer after 0.3 seconds instead of 20, even if the first one has gone on with a long conversation. On one P100 it is 0.4 instead of 41 seconds, but only while one of the conversations is still short.
 
 With long contexts the smaller cards get slower, because more of the context is in RAM. On cards below 14 GB, images are processed by the CPU: one request with an image took about 52 seconds (on my Xeon E5-2680 v3) instead of 12 on the GPU.
+
+NemoChonk needs about 90 seconds to start. It learns which parts of the model are used most and puts those on the card. Right after the very first start it therefore writes more slowly, about 26 instead of 40 tokens per second in our test; after a few minutes of use it was at full speed. It remembers this for the next start.
 
 After a start, Qwen4 first loads its n-gram table (22 GB) into free memory. That takes less than a minute from a fast SSD and longer from a hard disk. Until it is done, or if there is not enough free memory for all of it, Qwen4 writes more slowly. The monitor page shows the state.
 

@@ -36,6 +36,9 @@ Install the package `ffmpeg` (`sudo apt install ffmpeg`). If the message says th
 **NemoChonk is not offered in the setup.**
 It needs a 24 GB card and a processor with AVX2. `grep -c avx2 /proc/cpuinfo` shows 0 if the processor does not have it.
 
+**NemoChonk does not start, or runs out of card memory.**
+It fills a 24 GB card almost completely, only about 300 MB stay free. Connect the monitor to another card or to the mainboard, and close programs that use the card. If other programs must use the same card, raise "Video memory kept free" in the settings. NemoChonk then keeps less of the model on the card and gets slightly slower.
+
 ## Helper cards for Cascade 3
 
 **The idle P100 or GP100 does not help.**
