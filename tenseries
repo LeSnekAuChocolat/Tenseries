@@ -213,6 +213,8 @@ def check(verbose=True):
         for c in cards:
             say(f"Card {c['index']}:  {c['name']}, {c['total'] / 1024:.0f} GB - {verdict(c, used, cat)}")
         say(f"Memory:  {total:.0f} GB, {avail:.0f} GB free")
+        if os.path.isdir(os.path.join(ROOT, "bin", "ffsafe")) and not (shutil.which("ffmpeg") and shutil.which("ffprobe")):
+            say("Hint:    video and WebP images need the package ffmpeg (Ubuntu, Debian: sudo apt install ffmpeg). Everything else works without it.")
     if not grp:
         fail("no usable card, or set of cards, was found. See \"Supported cards\" in README.md.")
     return grp, cat

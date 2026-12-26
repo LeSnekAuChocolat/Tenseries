@@ -8,6 +8,7 @@ rm -rf "$D"; mkdir -p "$D/$N/bin" "$D/$N/lib" "$D/$N/control"; cd "$U"
 for b in pe-muse-sm61 pe-muse-sm60 pe-muse-tp pe-qwen4-sm61 pe-cascade-sm61 pe-nemo-sm61; do [ -x bin/$b ] || { echo "bin/$b is missing, run ./build.sh"; exit 1; }; strip -o "$D/$N/bin/$b" bin/$b; done
 # file names from the compiler must not reveal who built it: build in a neutral folder such as /tmp/tenseries-build
 if grep -lE "$HOME|/home/[a-z]" "$D/$N"/bin/*; then echo "these programs contain a path of a home folder; build in a neutral folder"; exit 1; fi
+if [ -d common/ffsafe ]; then cp -r common/ffsafe "$D/$N/bin/"; chmod 755 "$D/$N"/bin/ffsafe/*; fi       # the server calls ffmpeg only through these two scripts
 for l in libcublas.so.12 libcublasLt.so.12; do cp -L "$T/cuda/lib/$l" "$D/$N/lib/$l"; done       # unmodified, as the CUDA EULA asks
 cp -r control/*.py control/*.json control/web "$D/$N/control/"
 cp -r tenseries VERSION README.md LICENSE THIRD_PARTY.md docs "$D/$N/"

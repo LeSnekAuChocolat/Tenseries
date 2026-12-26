@@ -78,3 +78,4 @@ engine() {   # STEP NAME
 R=0; for b in "$@"; do engine compile "$b" || R=1; done
 wait $W || R=1; [ $R = 0 ] || exit 1
 for b in "$@"; do engine link "$b"; done
+if [ -d "$U/common/ffsafe" ]; then rm -rf "$U/bin/ffsafe"; cp -r "$U/common/ffsafe" "$U/bin/"; chmod 755 "$U"/bin/ffsafe/*; fi      # video: ffmpeg is called only through these scripts

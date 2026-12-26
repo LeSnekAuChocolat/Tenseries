@@ -24,6 +24,7 @@ ex() { set +e; "$@" > "$W/out" 2>&1 < /dev/null; RC=$?; set -e; }       # run, k
 mkdir -p "$HOME" "$W/fake" "$W/$N/bin"; cp "$U/tests/fake/nvidia-smi" "$W/fake/"
 cp -r "$U"/{tenseries,VERSION,control} "$W/$N/"; for b in pe-muse-sm61 pe-muse-sm60 pe-muse-tp pe-qwen4-sm61 pe-cascade-sm61 pe-nemo-sm61; do      # the wrapper lets the stand-in show up under its own name, like a real engine
   cp "$U/tests/fake/engine" "$W/$N/bin/$b.py"; printf '#!/bin/bash\nexec -a "$0" "$(command -v python3)" "$0.py" "$@"\n' > "$W/$N/bin/$b"; chmod +x "$W/$N/bin/$b"; done
+mkdir "$W/$N/bin/ffsafe"
 # tiny model files, same names and folders as the real ones
 python3 - "$W" "$N" <<'PY'
 import hashlib, json, os, sys
@@ -56,6 +57,7 @@ if [ $PART != cards ]; then ex sh "$U/install.sh" --no-setup; [ $RC = 0 ] || bad
 if [ $PART = check ]; then
 ex sh "$U/install.sh" --no-setup; [ $RC = 0 ] || bad reinstall; ok "install again"
 
+FAKE_GPUS="Tesla P40|6.1|24576|5" ex "$TS" check; if command -v ffmpeg >/dev/null && command -v ffprobe >/dev/null; then ! grep -q "package ffmpeg" "$W/out" || bad "hint although ffmpeg is there"; else has "package ffmpeg"; fi; ok "hint about ffmpeg"
 cards() { FAKE_GPUS="$1" ex "$TS" check; has "$2"; ok "check: $2"; }
 cards "Tesla P40|6.1|24576|5" "Tesla P40, 24 GB - can be used"
 cards "Tesla P40|6.1|22919|5" "Error correction (ECC)"; [ $RC = 0 ] || bad "P40 with ECC refused"
