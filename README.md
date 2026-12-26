@@ -132,7 +132,7 @@ Our own measurements, in tokens per second. "Reading" is the processing of your 
 | --- | --- | --- | --- | --- |
 | P6000, Qwen4 35B-A3B | about 1600 (30,000-token prompt) | about 94 with a short prompt, about 86 after 30,000 tokens | about 152 | about 177 |
 | P6000, Cascade 3 30B-A3B | about 1760 (10,000-token prompt), about 1330 (32,000) | about 110 with a short prompt, about 92 after 32,000 tokens | about 216 | about 252 |
-| P6000, NemoChonk Nano 95B-A7B | about 690 (7,900-token prompt), about 650 (29,000) | about 40 with a short prompt, about 37 after 29,000 tokens | not measured | about 74 |
+| P6000, NemoChonk Nano 95B-A7B | about 690 (7,900-token prompt), about 650 (29,000) | about 40 with a short prompt, about 37 after 29,000 tokens | not measured | 64 to 74 |
 | GP100 + P100, Muse Glimmer 1.5 30B | about 445 (6,400-token prompt), about 425 (30,000) | about 46 | about 87 | about 97 |
 | P6000, Muse Glimmer 1.5 30B | about 200 (35,000-token prompt) | about 26 | about 49 | about 52 |
 | One P100 16 GB, Muse Glimmer 1.5 30B | about 240 (8,000-token prompt) | about 31 | about 54 | about 57 |
