@@ -52,6 +52,7 @@ struct Request {
     bool done = false; bool limit = false; std::string error;
     server_slot_stats stats;
     int slot = -1;
+    std::shared_ptr<Request> lead; int lead_n = 0;   // waits in the queue until this request has read their common start, so many tokens
 };
 
 static const llama_vocab* g_vocab = nullptr;
@@ -222,6 +223,24 @@ static std::vector<int> point_marks(const server_tokens& p, int from, int part) 
     return m;
 }
 
+// Agents with the same start that come together: the first one reads it, the others wait in the queue until it is done, then copy it. Fewer common tokens than JOIN are
+// not worth a wait. Decided anew each time, so nobody waits for a request that has ended. true: r stays in the queue for now
+enum { JOIN = 1024 };
+static bool wait_for_start(std::vector<Slot>& slots, Request& r) {
+    auto reading = [&](const Request* q) { for (auto& s : slots) if (s.r.get() == q && !s.gen) return &s; return (Slot*)nullptr; };
+    if (r.lead) { Slot* l = reading(r.lead.get()); if (l && l->done < r.lead_n) return true; r.lead.reset(); }
+    int have = 0; for (auto& s : slots) if (s.cache.size()) have = std::max(have, reusable(s, r.prompt).n);
+    Slot* best = nullptr; int q = have + JOIN - 1;
+    for (auto& s : slots) if (s.r && !s.gen) {
+        int c = std::min((int)s.r->prompt.get_common_prefix(r.prompt), std::min((int)r.prompt.size(), (int)s.r->prompt.size()) - 1);
+        while (c > 0 && r.prompt[c] == LLAMA_TOKEN_NULL && r.prompt[c - 1] == LLAMA_TOKEN_NULL) c--;   // never inside an image
+        if (c > q && s.done < c) { q = c; best = &s; } }
+    if (!best) return false;
+    r.lead = best->r; r.lead_n = q; auto& m = best->marks; auto i = std::lower_bound(m.begin(), m.end(), q); if (i == m.end() || *i != q) m.insert(i, q);   // the restore point they start from
+    fprintf(stderr, "a prompt of %zu tokens waits for the first %d tokens that slot %d is reading\n", r.prompt.size(), q, (int)(best - slots.data()));
+    return true;
+}
+
 // make room in the KV pool for slot `c` to hold `ntok` positions: evict idle slots' caches (least recently used first)
 static bool ensure_kv(std::vector<Slot>& slots, int c, int ntok, int keep = -1) {
     while (!pe::kv_ensure(c, ntok)) {
@@ -256,7 +275,9 @@ static void scheduler() {
                 std::unique_lock<std::mutex> lk(g_mu);
                 if (g_queue.empty() && nfree == S) g_cv.wait(lk, [] { return !g_queue.empty(); });
                 if (g_queue.empty() || nfree == 0) break;
-                r = g_queue.front(); g_queue.pop_front();
+                auto it = g_queue.begin(); while (it != g_queue.end() && !(*it)->cancel && wait_for_start(slots, **it)) ++it;
+                if (it == g_queue.end()) break;
+                r = *it; g_queue.erase(it); r->lead.reset();
             }
             const int n = (int)r->prompt.size();
             if (r->cancel) { std::lock_guard<std::mutex> lk(r->mu); r->done = true; r->cv.notify_all(); continue; }
@@ -279,7 +300,7 @@ static void scheduler() {
             if (src >= 0 && !slots[src].r) {
                 const int L = (int)slots[src].cache.size(), P = std::min(slots[src].np, L); const bool goes_on = u.common >= P - 8;   // its whole latest prompt is in the new one (the answer often comes back shortened)
                 const bool empty = best >= 0 && slots[best].cache.size() == 0;
-                if (goes_on || (empty ? L - u.common <= 256 : P - u.common <= 1024)) best = src;
+                if (goes_on || (u.common * 2 >= P && (empty ? L - u.common <= 256 : P - u.common <= 1024))) best = src;
             }
             if (src != best && u.n <= 64) { src = best; u = reusable(slots[best], r->prompt); }   // not worth a copy
             kv_rank(slots[best], 1);                                  // before pages are mapped: an idle slot's pages would be the first to leave the card
