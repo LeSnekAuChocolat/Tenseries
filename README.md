@@ -140,6 +140,8 @@ Our own measurements, in tokens per second. "Reading" is the processing of your 
 
 **Several agents with the same long system prompt (Muse Glimmer):** with about 8,900 shared tokens on two cards, the second agent starts to answer after 0.3 seconds instead of 20, even if the first one has gone on with a long conversation. On one P100 it is 0.4 instead of 41 seconds, but only while one of the conversations is still short.
 
+This also works when the agents start at the same moment: the first one reads the shared part, the others wait for it and copy it. Four agents with about 4,000 shared tokens were all done after 13 instead of 33 seconds on two cards, 24 seconds on one P100 and 26 on the P6000 (before the change: 73 seconds, measured on one GP100).
+
 With long contexts the smaller cards get slower, because more of the context is in RAM. On cards below 14 GB, images are processed by the CPU: one request with an image took about 52 seconds (on my Xeon E5-2680 v3) instead of 12 on the GPU.
 
 NemoChonk needs about 90 seconds to start. It learns which parts of the model are used most and puts those on the card. Right after the very first start it therefore writes more slowly, about 26 instead of 40 tokens per second in our test; after a few minutes of use it was at full speed. It remembers this for the next start.
