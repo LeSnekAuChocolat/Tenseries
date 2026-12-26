@@ -144,6 +144,8 @@ With long contexts the smaller cards get slower, because more of the context is 
 
 NemoChonk needs about 90 seconds to start. It learns which parts of the model are used most and puts those on the card. Right after the very first start it therefore writes more slowly, about 26 instead of 40 tokens per second in our test; after a few minutes of use it was at full speed. It remembers this for the next start.
 
+The number of processor cores matters for NemoChonk. With the engine limited to 8 cores it wrote about 29 tokens per second, with 4 cores about 19 (one request, one run each, on the virtual machine we test on). A real small processor may behave differently.
+
 After a start, Qwen4 first loads its n-gram table (22 GB) into free memory. That takes less than a minute from a fast SSD and longer from a hard disk. Until it is done, or if there is not enough free memory for all of it, Qwen4 writes more slowly. The monitor page shows the state.
 
 ### Even faster, slightly less exact

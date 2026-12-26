@@ -107,8 +107,8 @@
           "env": "PE_EXP_THREADS",
           "label": "Processor threads for experts",
           "type": "number",
-          "default": "12",
-          "recommended": "12",
+          "default": "",
+          "recommended": "",
           "experimental": false,
           "description": "Threads that compute the experts lying in RAM.",
           "effect": "More threads: faster writing until the memory is the limit",
@@ -116,6 +116,7 @@
           "min": 1,
           "max": 18,
           "unit": "",
+          "empty": "automatic, up to 12 and always fewer than the processor has cores",
           "change": "Lower if other programs need the processor."
         },
         {

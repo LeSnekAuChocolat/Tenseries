@@ -2,7 +2,7 @@
 //   PE_EXP_MB=n       experts on the card, MB (default: all); the others stay in pinned RAM, in the file's format
 //   PE_KEEP=1         keep a RAM copy of the experts on the card too (default: every expert is held once)
 //   PE_USAGE=file     ranking "layer expert count" for the placement        PE_FREE_MB=6144  RAM that has to stay free
-//   PE_EXP_THREADS=12 CPU threads for experts       PE_ACT8=1  8-bit activations there       PE_ZEROS=1  count zeros after ReLU^2
+//   PE_EXP_THREADS=n  CPU threads for experts (default: up to 12, always fewer than the usable cores)       PE_ACT8=1  8-bit activations there       PE_ZEROS=1  count zeros after ReLU^2
 //   PE_BATCH=1024     most tokens per prefill batch       PE_STAGE_MB=384  card memory for missing experts of a batch
 //   PE_MISS=auto      missing experts of a batch: cpu, copy or auto (shortest expected time, from rates measured at the start)
 #pragma once
@@ -164,8 +164,11 @@ static void log_select(Work& w, const Seq& q, int il, int row, int pos, int T, i
 static bool narrow(uint32_t type) { bool n = false; visit(type, [&](auto tr) { n = decltype(tr)::TAB > 8192; }); return n; }
 // what missing experts need: staging areas on the card and the CPU threads. After place_experts
 static size_t stage_bytes(const Model& m) { return std::max(((size_t)envi("PE_STAGE_MB", 384) << 20) / 3, m.x.largest()); }
+// helper threads spin while a step runs, so there must be fewer than the usable cores (one stays for the scheduler or, if that is pinned elsewhere, for the rest)
+static int exp_threads() { cpu_set_t s; CPU_ZERO(&s); const int usable = sched_getaffinity(0, sizeof s, &s) == 0 ? CPU_COUNT(&s) : (int)std::thread::hardware_concurrency(), most = std::max(1, usable - 1), want = envi("PE_EXP_THREADS", 0), n = std::min(want > 0 ? want : 12, most);
+    fprintf(stderr, "engine: %d CPU threads for experts (%d usable cores)%s\n", n, usable, want > n ? ", fewer than PE_EXP_THREADS asks for" : ""); return n; }
 static void init_missing(const Model& m, Work& w, CpuExperts* cx) { if (m.x.resident >= (int)m.x.L.size() * NX) return; w.stb = stage_bytes(m); w.raw = dmalloc<uint8_t>(w.stb); for (int i = 0; i < 2; i++) w.st[i] = dmalloc<uint8_t>(w.stb);
-    w.cx = cx; cx->pin = [] { cpu::rest(); }; cx->act8 = envi("PE_ACT8", 0); cx->count = envi("PE_ZEROS", 0); for (size_t l = 0; l < m.x.L.size(); l++) { auto& y = m.x.L[l]; cx->L.push_back({y.raw.data(), y.ru, y.tu, y.td, y.on.data(), w.mail + l * MAXSEQ}); } cx->start(envi("PE_EXP_THREADS", 12)); }
+    w.cx = cx; cx->pin = [] { cpu::rest(); }; cx->act8 = envi("PE_ACT8", 0); cx->count = envi("PE_ZEROS", 0); for (size_t l = 0; l < m.x.L.size(); l++) { auto& y = m.x.L[l]; cx->L.push_back({y.raw.data(), y.ru, y.tu, y.td, y.on.data(), w.mail + l * MAXSEQ}); } cx->start(exp_threads()); }
 // cx = nullptr: init_missing follows later
 static Work new_work(const Model& m, int n_ctx, CpuExperts* cx) {
     Work w{}; const size_t B = w.B = std::max<int>(MAXSEQ, envi("PE_BATCH", 1024)), P = B * NU; w.npart = 1 << 22; w.nsc = std::max(n_ctx, 1 << 24);
