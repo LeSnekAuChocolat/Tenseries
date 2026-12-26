@@ -11,6 +11,7 @@
 #include "pgb.cuh"
 #include "gemm.cuh"
 #include "gemvn.cuh"
+#include "gx.cuh"
 #include <cublas_v2.h>
 #include <cuda.h>
 #include "../../common/gguf.hpp"
@@ -401,7 +402,7 @@ static bool narrow(uint32_t type) { bool n = false; visit(type, [&](auto tr) { n
 // cols > 0: the items are the columns 0 .. cols - 1. If they fill less than half of the card, the work is also split along K (up to 2 blocks per SM) and the parts are added.
 // g32: tiles of 32 tokens (always for the types with a table over 8 KB)
 static int GPART = getenv("GPART") ? atoi(getenv("GPART")) : 120; static bool g_ksplit = getenv("NOKS") == nullptr;
-static void gemm(const Pre& p, const QM& m, const Act& a, float* y, int nitems, const int4* items, const int* perm, cudaStream_t st, int cols = 0, bool g32 = false) { const int rt = m.N == LR + HC ? LR / GR : (m.N + GR - 1) / GR;   // hc_down: rows 256..259 are done by p_update
+static void gemm(const Pre& p, const QM& m, const Act& a, float* y, int nitems, const int4* items, const int* perm, cudaStream_t st, int cols = 0, bool g32 = false) { if (nitems <= 0) return; const int rt = m.N == LR + HC ? LR / GR : (m.N + GR - 1) / GR;   // hc_down: rows 256..259 are done by p_update
     int ks = 1, step = 0; float* o = y; const int chunks = m.K / 128; const size_t n = (size_t)cols * m.N; if (g_ksplit && cols && nitems * rt * 2 <= GPART) { step = std::max(1, (chunks * nitems * rt + GPART - 1) / GPART); ks = (chunks + step - 1) / step; step *= 4; if (ks > 1 && n * ks <= p.npart) o = p.gpart; else ks = 1; }
     visit(m.type, [&](auto tr) { typedef decltype(tr) T; auto go = [&](auto g) { constexpr int G = decltype(g)::value; const int nb = nitems * rt * ks; if (p.a16) k_gemm<T, true, G><<<nb, 4 * G, 0, st>>>(m.w, m.stride, items, rt, perm, a.q, a.s, g_tab[m.type], o, m.K, m.N, m.F, ks, step, n); else k_gemm<T, false, G><<<nb, 4 * G, 0, st>>>(m.w, m.stride, items, rt, perm, a.q, a.s, g_tab[m.type], o, m.K, m.N, m.F, ks, step, n); };
         if constexpr (T::TAB > 8192) go(std::integral_constant<int, 32>()); else { if (g32) go(std::integral_constant<int, 32>()); else go(std::integral_constant<int, 64>()); } });
@@ -409,6 +410,14 @@ static void gemm(const Pre& p, const QM& m, const Act& a, float* y, int nitems, 
 // float matrices: widened to fp32 in a scratch buffer, then SGEMM
 static void fgemm(const Pre& p, const FM& m, const float* x, int xst, int T, float* y, cudaStream_t st) { const float* w = (const float*)m.w; if (m.bf) { p_widen<<<g_nsm * 8, 256, 0, st>>>((const uint16_t*)m.w, p.fw, m.K * m.N); w = p.fw; }
     cublasSetStream(p.bl, st); const float one = 1.f, zero = 0.f; if (cublasSgemm(p.bl, CUBLAS_OP_T, CUBLAS_OP_N, m.N, T, m.K, &one, w, m.K, x, xst, &zero, y, m.N) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("sgemm"); }
+// experts with few tokens (prompt path, gate+up): GEMV-style, the record's weights are decoded once and multiplied with the item's tokens (k_gemvx, gx.cuh).
+// Same integer sums as k_gemm, other float order (relative 1.5e-7). n per type and activation mode = the measured break-even against the 32-token tiles.
+// PE_GX: 1 (default) = 16-bit activations only, 2 = also with 8-bit activations (PE_ACT8; did not pass the paired-loss rule, so off by default), 0 = off
+static int g_gx = [] { const char* v = getenv("PE_GX"); return v && *v ? atoi(v) : 1; }();
+static int gx_n(const QM& m, bool a16) { if (g_gx <= 0 || m.F != 1 || (!a16 && g_gx < 2)) return 0; switch (m.type) {
+    case 29: case 22: return 8; case 17: return a16 ? 8 : 5; case 16: case 21: return a16 ? 5 : 4; case 18: return a16 ? 5 : 3; case 12: return a16 ? 4 : 3; default: return 0; } }   // IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS / IQ3_S, IQ3_XXS, Q4_K
+static void gemvx(const QM& m, const Act& a, float* y, int nitems, const int4* items, const int* perm, bool a16, cudaStream_t st) { if (nitems <= 0) return;
+    visit(m.type, [&](auto tr) { typedef decltype(tr) T; const int grid = std::min(nitems * (m.N / R) / 4 + 1, g_nsm * 8); if (a16) k_gemvx<T, 2, true><<<grid, 128, 0, st>>>(m.w, m.stride, items, nitems, perm, a.q, a.s, g_tab[m.type], y, m.K, m.N); else k_gemvx<T, 2, false><<<grid, 128, 0, st>>>(m.w, m.stride, items, nitems, perm, a.q, a.s, g_tab[m.type], y, m.K, m.N); }); }
 static int make_items(int4* it, int n, int start, int cnt, int mat, int G) { for (int i = 0; i < cnt; i += G) it[n++] = make_int4(mat, start + i, std::min(G, cnt - i), 0); return n; }
 // tokens tk[p0 .. p0 + T) of slot sl. Leaves the residual streams of all T tokens in p.X (before the output norm)
 static void prefill(Model& m, Pre& p, Slot& sl, const std::vector<int>& tk, int p0, int T, cudaStream_t st) {
@@ -458,9 +467,10 @@ static void prefill(Model& m, Pre& p, Slot& sl, const std::vector<int>& tk, int 
         if (getenv("RCHK")) { const size_t k = (size_t)T * NUSE; std::vector<int> a(k), b(k); std::vector<float> x(k), y(k); auto get = [&](std::vector<int>& i, std::vector<float>& f) { CK(cudaStreamSynchronize(st)); CK(cudaMemcpy(i.data(), p.ids, k * 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(f.data(), p.wE, k * 4, cudaMemcpyDeviceToHost)); }; get(a, x); k_route<<<T, 1024, 0, st>>>(p.rl, p.ids, p.wE); get(b, y);
             size_t bad = 0; double e = 0; for (size_t i = 0; i < k; i++) { bad += a[i] != b[i]; e = std::max(e, (double)fabsf(x[i] - y[i])); } static size_t tb = 0, tn = 0; static double te = 0; tb += bad; tn += k; te = std::max(te, e); fprintf(stderr, "route check: %zu of %zu ids differ, max weight difference %.1e\n", tb, tn, te); } P("router top8", st); CK(cudaMemcpyAsync(p.h_ids, p.ids, (size_t)T * NUSE * 4, cudaMemcpyDeviceToHost, st)); CK(cudaStreamSynchronize(st)); P("ids to host", st);
         static const int g32n = getenv("G32N") ? atoi(getenv("G32N")) : 768; const bool g32 = T < g32n; const int ns = T * NUSE, G = g32 || narrow(l.gu.type) ? 32 : 64, G2 = g32 || narrow(l.dn.type) ? 32 : 64; int cnt[NEXP + 1] = {}, at[NEXP]; for (int i = 0; i < ns; i++) cnt[p.h_ids[i] + 1]++; for (int e = 0; e < NEXP; e++) { cnt[e + 1] += cnt[e]; at[e] = cnt[e]; }
-        for (int i = 0; i < ns; i++) { const int k = at[p.h_ids[i]]++; p.h_slot[i] = k; p.h_perm[k] = i / NUSE; } int n1 = 0, n2; for (int e = 0; e < NEXP; e++) n1 = make_items(hei, n1, cnt[e], cnt[e + 1] - cnt[e], e, G); n2 = n1; if (G2 != G) for (int e = 0; e < NEXP; e++) n2 = make_items(hei, n2, cnt[e], cnt[e + 1] - cnt[e], e, G2);
+        for (int i = 0; i < ns; i++) { const int k = at[p.h_ids[i]]++; p.h_slot[i] = k; p.h_perm[k] = i / NUSE; } const int gn = gx_n(l.gu, p.a16); int n1 = 0, n2, nv = 0; if (gn) { for (int e = 0; e < NEXP; e++) if (cnt[e + 1] - cnt[e] > gn) n1 = make_items(hei, n1, cnt[e], cnt[e + 1] - cnt[e], e, G); const int nt = n1;   // tiles first, then one GEMV item per expert with 1..gn tokens
+            for (int e = 0; e < NEXP; e++) if (const int c = cnt[e + 1] - cnt[e]; c > 0 && c <= gn) n1 = make_items(hei, n1, cnt[e], c, e, 8); nv = n1 - nt; } else for (int e = 0; e < NEXP; e++) n1 = make_items(hei, n1, cnt[e], cnt[e + 1] - cnt[e], e, G); n2 = n1; if (G2 != G || gn) for (int e = 0; e < NEXP; e++) n2 = make_items(hei, n2, cnt[e], cnt[e + 1] - cnt[e], e, G2);
         CK(cudaMemcpyAsync(p.slot, p.h_slot, ns * 4, cudaMemcpyHostToDevice, st)); CK(cudaMemcpyAsync(p.perm, p.h_perm, ns * 4, cudaMemcpyHostToDevice, st)); CK(cudaMemcpyAsync(ei, hei, n2 * 16, cudaMemcpyHostToDevice, st)); P("group", st);
-        gemm(p, l.gu, p.aM, p.yg, n1, ei, p.perm, st, 0, g32); P("experts gate+up", st); p_ffact<<<g1, 128, 0, st>>>(p.yg, ns, p.aF.q, p.aF.s, p.a16); P("ffn act", st); gemm(p, l.dn, p.aF, p.yd, G2 != G ? n2 - n1 : n1, G2 != G ? ei + n1 : ei, nullptr, st, 0, g32); P("experts down", st);
+        gemm(p, l.gu, p.aM, p.yg, n1 - nv, ei, p.perm, st, 0, g32); gemvx(l.gu, p.aM, p.yg, nv, ei + n1 - nv, p.perm, p.a16, st); P("experts gate+up", st); p_ffact<<<g1, 128, 0, st>>>(p.yg, ns, p.aF.q, p.aF.s, p.a16); P("ffn act", st); gemm(p, l.dn, p.aF, p.yd, G2 != G || gn ? n2 - n1 : n1, G2 != G || gn ? ei + n1 : ei, nullptr, st, 0, g32); P("experts down", st);
         dense(l.sg, p.aM, p.ysg); if (l.smerge) p_ffact<<<g1, 128, 0, st>>>(p.ysg, T, p.aS.q, p.aS.s, p.a16); else { dense(l.su, p.aM, p.ysu); p_ffact2<<<g1, 128, 0, st>>>(p.ysg, p.ysu, T, p.aS.q, p.aS.s, p.a16); } dense(l.sd, p.aS, p.ysd); p_dot<<<g1, 128, 0, st>>>(p.mix, l.gsh, T, p.gsh); P("shared expert", st);
         u = PUpd{p.yd, p.slot, p.wE, p.ysd, p.gsh, p.inj}; ko = 8; }
     upd(nullptr, nullptr); CK(cudaGetLastError()); }

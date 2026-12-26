@@ -1,0 +1,211 @@
+{
+  "models": [
+    {
+      "id": "nemochonk-nano-95b",
+      "name": "NemoChonk Nano 95B-A7B (IQ2_XXS)",
+      "path": "{models}/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf",
+      "mmproj": "{models}/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+      "aliases": [
+        "nemochonk-nano-95b",
+        "nemochonk"
+      ],
+      "arch": "MoE 95B / 7B active, delta-net and attention",
+      "ram_gb": 13,
+      "env": {
+        "PE_CHAT_TEMPLATE": "{models}/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS/chat_template.jinja"
+      }
+    }
+  ],
+  "backends": [
+    {
+      "id": "nemo_sm61",
+      "name": "NemoChonk, single sm_61 card, experts split between card and RAM",
+      "binary": "pe-nemo-sm61",
+      "models": [
+        "nemochonk-nano-95b"
+      ],
+      "cc": "6.1",
+      "gpu_count": 1,
+      "min_vram_mb": 24000,
+      "memory_max": "24G",
+      "params": [
+        "pool_tokens",
+        "slots"
+      ],
+      "argv": [
+        "{model}",
+        "{port}",
+        "{pool_tokens}",
+        "{slots}",
+        "{mmproj}"
+      ],
+      "defaults": {
+        "pool_tokens": 300000,
+        "slots": 4
+      },
+      "limits": {
+        "pool_tokens": [
+          4096,
+          1000000
+        ],
+        "slots": [
+          1,
+          4
+        ]
+      },
+      "env": {},
+      "perf": "reading 690 tok/s (7,900 tokens), 597 at 58,000; writing 37-39 tok/s for 1 agent, about 100 for 4 (images on, 59% of the experts on the card)",
+      "options": [
+        {
+          "env": "PE_SLOT_CTX",
+          "label": "Max context of one request",
+          "type": "number",
+          "default": "",
+          "recommended": "",
+          "experimental": false,
+          "description": "Longest context one agent may use.",
+          "effect": "No speed change",
+          "quality": "No loss",
+          "min": 4096,
+          "max": 1000000,
+          "unit": "tokens",
+          "empty": "no limit, one agent may use the whole pool",
+          "change": "Lower: one agent cannot take the memory from the others, but longer requests are refused. Example: 150000 = about 150K tokens per agent."
+        },
+        {
+          "env": "PE_EXP_MB",
+          "label": "Card memory for experts",
+          "type": "number",
+          "default": "",
+          "recommended": "",
+          "experimental": false,
+          "description": "How much video memory holds parts of the model (experts). The others stay in RAM and are computed by the processor.",
+          "effect": "Less: slower writing and reading",
+          "quality": "No loss",
+          "min": 0,
+          "max": 24000,
+          "unit": "MB",
+          "change": "Normally empty. Lower only to keep video memory free for something else.",
+          "empty": "all memory that is left"
+        },
+        {
+          "env": "PE_PROMOTE",
+          "label": "Experts moved to the card between two words",
+          "type": "number",
+          "default": "1",
+          "recommended": "1",
+          "experimental": true,
+          "description": "Parts of the model that turn out to be needed often move from RAM to the card while it runs.",
+          "effect": "More hits on the card over time; each move costs about a millisecond",
+          "quality": "No loss",
+          "min": 0,
+          "max": 8,
+          "unit": "",
+          "change": "0: the placement of the start stays until the next start."
+        },
+        {
+          "env": "PE_EXP_THREADS",
+          "label": "Processor threads for experts",
+          "type": "number",
+          "default": "12",
+          "recommended": "12",
+          "experimental": false,
+          "description": "Threads that compute the experts lying in RAM.",
+          "effect": "More threads: faster writing until the memory is the limit",
+          "quality": "No loss",
+          "min": 1,
+          "max": 18,
+          "unit": "",
+          "change": "Lower if other programs need the processor."
+        },
+        {
+          "env": "PE_VRAM_MARGIN_MB",
+          "label": "Video memory kept free",
+          "type": "number",
+          "default": "330",
+          "recommended": "330",
+          "experimental": false,
+          "description": "Video memory that is not used.",
+          "effect": "Each 100 MB less for experts makes the model slightly slower",
+          "quality": "No loss",
+          "min": 100,
+          "max": 8000,
+          "unit": "MB",
+          "change": "Higher if another program uses the same card."
+        },
+        {
+          "env": "PE_DECODE_SHARE",
+          "label": "Decode share while a prompt is processed",
+          "type": "number",
+          "default": "0.35",
+          "recommended": "0.35",
+          "experimental": false,
+          "min": 0.05,
+          "max": 0.9,
+          "description": "How the card's time is split when one agent sends a prompt while others are writing.",
+          "effect": "Moves speed between decode and prefill; no change when only one of them runs",
+          "quality": "No loss",
+          "change": "Higher: agents that are writing slow down less, new prompts take longer. Lower: the other way round. Example: 0.2 gives writing agents about 20% of the time, so a prompt runs at about 80% of full speed."
+        },
+        {
+          "env": "PE_SHARED_BATCH",
+          "label": "Prompt batch while others generate",
+          "type": "number",
+          "default": "512",
+          "recommended": "512",
+          "experimental": true,
+          "min": 64,
+          "max": 512,
+          "description": "How much of a prompt is read in one go while other agents are writing.",
+          "effect": "Smoother decode or faster prefill, depending on the direction",
+          "quality": "No loss",
+          "unit": "tokens",
+          "change": "Lower: writing agents pause more briefly, but prompts are read more slowly."
+        },
+        {
+          "env": "PE_IMAGE_MAX_TOKENS",
+          "label": "Max tokens per image",
+          "type": "number",
+          "default": "",
+          "recommended": "",
+          "experimental": false,
+          "description": "How much detail is kept from one image.",
+          "effect": "Lower values speed up images; text speed unchanged",
+          "quality": "Lower values lose fine detail, such as small text in images",
+          "min": 64,
+          "max": 2161,
+          "unit": "tokens",
+          "empty": "about 2160, the maximum",
+          "change": "Lower: faster images, less detail. Example: a picture of 330 tokens takes about 0.4 s to encode, one of 2100 about 5 s."
+        },
+        {
+          "env": "PE_BATCH",
+          "label": "Tokens read at once",
+          "type": "number",
+          "default": "1024",
+          "recommended": "1024",
+          "experimental": false,
+          "description": "How many tokens of a prompt are read in one step.",
+          "effect": "1024 reads long prompts 20 to 24% faster than 512",
+          "quality": "No loss measured",
+          "min": 64,
+          "max": 1024,
+          "unit": "tokens",
+          "empty": "1024",
+          "change": "Lower: other agents' answers pause for a shorter time while a prompt is read. Higher: more video memory for buffers, less for the model."
+        }
+      ],
+      "param_help": {
+        "pool_tokens": "Context memory shared by all agents. Lower: more of the model fits on the card and it runs faster, but fewer old conversations stay cached. 100,000 tokens take about 1.0 GB.",
+        "slots": "Agents served at the same time. Lower: fewer agents in parallel, the others wait in the queue."
+      },
+      "cpu": [
+        "avx2",
+        "fma",
+        "f16c",
+        "bmi2"
+      ],
+      "fills_card": true
+    }
+  ]
+}

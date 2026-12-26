@@ -131,6 +131,11 @@ def ram_gb():
     return v["MemTotal"], v["MemAvailable"]
 
 
+def cpu_flags():
+    with open("/proc/cpuinfo") as f:
+        return set(next((x.split(":", 1)[1] for x in f if x.startswith("flags")), "").split())
+
+
 def catalog():
     d = os.path.join(ROOT, "control")
     cat = read_json(os.path.join(d, "catalog.json"), None)
@@ -138,9 +143,11 @@ def catalog():
         fail(f"the installation in {ROOT} is incomplete. Please install again.")
     have = {b["id"]: b for b in cat["backends"]}
     for f in sorted(glob.glob(os.path.join(d, "catalog_*.json"))):
-        b = read_json(f, {})
-        if "binary" in b:
+        part = read_json(f, {})
+        for b in [part] if "binary" in part else part.get("backends", []):
             have[b["id"]] = b
+        if "binary" not in part:
+            cat["models"] = list({m["id"]: m for m in cat["models"] + part.get("models", [])}.values())
     cat["backends"] = list(have.values())
     cat["downloads"] = read_json(os.path.join(d, "downloads.json"), {"models": {}})["models"]
     return cat
@@ -149,11 +156,12 @@ def catalog():
 def groups(cat, cards):
     """Card groups that can run something, each with its (backend, model) choices, best first."""
     pref = cat.get("preferred", {})
+    cpu = cpu_flags()
     out = []
 
     def choices(cc, n, mem):
         order = pref.get(cc, [])
-        bs = [b for b in cat["backends"] if b["cc"] == cc and b["gpu_count"] == n and mem >= b.get("min_vram_mb", 0)]
+        bs = [b for b in cat["backends"] if b["cc"] == cc and b["gpu_count"] == n and mem >= b.get("min_vram_mb", 0) and cpu.issuperset(b.get("cpu", []))]
         bs.sort(key=lambda b: order.index(b["id"]) if b["id"] in order else 99)
         return [(b, m) for b in bs for m in cat["models"] if m["id"] in b["models"]]
     single = [c for c in cards if c["cc"] == "6.1"]
@@ -344,7 +352,8 @@ def get_model(cat, mid, models_dir, folder=None, verify=True, download=True):
         fail("model files are missing: " + ", ".join(os.path.basename(f["file"]) for f, _ in need))
     while need:
         todo = sum(f["size"] - (os.path.getsize(p + ".part") if os.path.exists(p + ".part") else 0) for f, p in need)
-        say(f"\n{name} needs {gb(todo)} from huggingface.co/{src['repo']} (licence: {src['license']}).")
+        repos = " and ".join(dict.fromkeys(f"huggingface.co/{f.get('repo', src['repo'])}" for f, _ in need))
+        say(f"\n{name} needs {gb(todo)} from {repos} (licence: {src['license']}).")
         for f, _ in need:
             say(f"  {f['what']:14} {gb(f['size'])}")
         os.makedirs(models_dir, exist_ok=True)
@@ -362,7 +371,7 @@ def get_model(cat, mid, models_dir, folder=None, verify=True, download=True):
         if free < todo + 2e9:
             fail("not enough disk space.")
         for f, p in need:
-            fetch(f"https://huggingface.co/{src['repo']}/resolve/{src['revision']}/{f['file']}", p, f["size"], f["sha256"], f["what"])
+            fetch(f"https://huggingface.co/{f.get('repo', src['repo'])}/resolve/{f.get('revision', src['revision'])}/{f['file']}", p, f["size"], f["sha256"], f["what"])
         need = missing(cat, mid, models_dir)
     say(f"{name}: all files are in place.")
     return True
@@ -575,7 +584,7 @@ def fit_pool(d, cat, cards):
     """The presets use almost the whole card. If the desktop or another program holds some of it, take less context memory."""
     b = next(x for x in cat["backends"] if x["id"] == d["backend"])
     held = max(c["used"] for c in cards if c["index"] in d["gpus"])
-    if str(d["options"].get("PE_KV_RAM_GB", "0")) not in ("", "0"):      # this engine measures the free memory and moves the rest to RAM
+    if b.get("fills_card") or str(d["options"].get("PE_KV_RAM_GB", "0")) not in ("", "0"):      # this engine measures the free memory and moves the rest to RAM
         if min(c["total"] - c["used"] for c in cards if c["index"] in d["gpus"]) < b["min_vram_mb"]:
             say(f"\nNote: other programs, for example the desktop, use {held / 1024:.1f} GB on the card. It will work more slowly than it could. "
                 "Close them if you can; `nvidia-smi` lists them.")
@@ -734,6 +743,7 @@ def uninstall(a):
     if os.path.islink(link) and os.path.realpath(link).startswith(os.path.realpath(DATA) + os.sep):
         os.unlink(link)
     shutil.rmtree(CONF, ignore_errors=True)
+    shutil.rmtree(os.path.expanduser("~/.local/state/tenseries"), ignore_errors=True)      # NemoChonk: which parts of the model were used most
     if drop:
         shutil.rmtree(ours, ignore_errors=True)
     for name in ("app", "current"):                    # only what the installer created

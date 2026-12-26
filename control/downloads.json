@@ -63,6 +63,36 @@
           "what": "model"
         }
       ]
+    },
+    "nemochonk-nano-95b": {
+      "repo": "Xylolabs/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF",
+      "revision": "7b2932b38859f12f7adcacce813aceb2bd614d03",
+      "license": "Mistral 5 Ecosystem Open-Weight License (companies above 1 billion US dollars revenue and model-hosting services need a separate licence)",
+      "files": [
+        {
+          "for": "path",
+          "file": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ2_XXS.gguf",
+          "size": 28206656000,
+          "sha256": "c795417273b5b66301989698e761a52b86bc68b2eb1a3529a3cd42b091f66126",
+          "what": "model"
+        },
+        {
+          "for": "mmproj",
+          "repo": "ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF",
+          "revision": "f3fb9c7ea5b4f026692ac12c81666e7692a6ed2b",
+          "file": "mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf",
+          "size": 1827190752,
+          "sha256": "8684b6ce25ab0206fb4fdcf61d491ad9ae9d685c5f0282b580aee67778061345",
+          "what": "image encoder"
+        },
+        {
+          "for": "PE_CHAT_TEMPLATE",
+          "file": "chat_template.jinja",
+          "size": 5039,
+          "what": "chat template (the model file has none; required)",
+          "sha256": "8dbce709b8910c6c1c13d484b11941ce0e5de290e5d83f2399d69e3e66bd9912"
+        }
+      ]
     }
   }
 }

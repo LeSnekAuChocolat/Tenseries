@@ -22,7 +22,7 @@ ok() { echo "ok    $1"; }; bad() { echo "FAIL  $1"; [ -f "$W/out" ] && tail -20 
 has() { grep -qF -- "$1" "$W/out" || bad "expected: $1"; }
 ex() { set +e; "$@" > "$W/out" 2>&1 < /dev/null; RC=$?; set -e; }       # run, keep output and exit code
 mkdir -p "$HOME" "$W/fake" "$W/$N/bin"; cp "$U/tests/fake/nvidia-smi" "$W/fake/"
-cp -r "$U"/{tenseries,VERSION,control} "$W/$N/"; for b in pe-muse-sm61 pe-muse-sm60 pe-muse-tp pe-qwen4-sm61 pe-cascade-sm61; do      # the wrapper lets the stand-in show up under its own name, like a real engine
+cp -r "$U"/{tenseries,VERSION,control} "$W/$N/"; for b in pe-muse-sm61 pe-muse-sm60 pe-muse-tp pe-qwen4-sm61 pe-cascade-sm61 pe-nemo-sm61; do      # the wrapper lets the stand-in show up under its own name, like a real engine
   cp "$U/tests/fake/engine" "$W/$N/bin/$b.py"; printf '#!/bin/bash\nexec -a "$0" "$(command -v python3)" "$0.py" "$@"\n' > "$W/$N/bin/$b"; chmod +x "$W/$N/bin/$b"; done
 # tiny model files, same names and folders as the real ones
 python3 - "$W" "$N" <<'PY'
@@ -30,7 +30,7 @@ import hashlib, json, os, sys
 w, n = sys.argv[1:]; p = f"{w}/{n}/control/downloads.json"; j = json.load(open(p))
 for m in j["models"].values():
     for f in m["files"]:
-        data = os.urandom(3_000_000); d = f"{w}/www/{m['repo']}/resolve/{m['revision']}/{f['file']}"
+        data = os.urandom(3_000_000); d = f"{w}/www/{f.get('repo', m['repo'])}/resolve/{f.get('revision', m['revision'])}/{f['file']}"
         os.makedirs(os.path.dirname(d), exist_ok=True); open(d, "wb").write(data); f["size"], f["sha256"] = len(data), hashlib.sha256(data).hexdigest()
 json.dump(j, open(p, "w"))
 PY
@@ -99,6 +99,8 @@ CFG="$HOME/.config/tenseries/config.json"
 layout() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1]))["deployments"]; got=sorted((x["backend"],x["gpus"],x["options"].get("PE_MMPROJ_CPU")) for x in d); assert got==json.loads(sys.argv[2]) or [list(g) for g in got]==json.loads(sys.argv[2]), got' "$CFG" "$1" || bad "card layout"; }
 FAKE_GPUS="Quadro P6000|6.1|24576|23000" ex "$TS" setup --yes --model qwen4-35b-a3b --no-start; [ $RC = 0 ] || bad "same settings kept"; ok "settings of an existing setup are kept"
 FAKE_GPUS="Quadro P6000|6.1|24576|5" ex "$TS" setup --yes --model cascade-3-30b-a3b; [ $RC = 0 ] || bad "Cascade"; has "Ready."; layout '[["cascade_sm61",[0],null]]'; ok "P6000: Cascade 3"
+if grep -qw avx2 /proc/cpuinfo; then FAKE_GPUS="Quadro P6000|6.1|24576|900" ex "$TS" setup --yes --model nemochonk-nano-95b; [ $RC = 0 ] || bad "NemoChonk"; has "more slowly"; has "Ready."; layout '[["nemo_sm61",[0],null]]'; [ "$(find "$HOME/.local/share/tenseries/models" -path '*NemoChonk*' -type f | wc -l)" = 3 ] || bad "NemoChonk files"; ok "P6000: NemoChonk, files from two sources"; fi
+FAKE_GPUS="Quadro P6000|6.1|24576|5" ex "$TS" setup --yes --model cascade-3-30b-a3b; [ $RC = 0 ] || bad "back to Cascade"
 FAKE_GPUS="GeForce GTX 1080 Ti|6.1|11264|5" ex "$TS" setup --yes --model cascade-3-30b-a3b; [ $RC != 0 ] || bad "Cascade on 11 GB"; has "does not run on these cards"; ok "1080 Ti: Cascade 3 refused"
 FAKE_GPUS="GeForce GTX 1080 Ti|6.1|11264|900" ex "$TS" setup --yes; [ $RC = 0 ] || bad "1080 Ti"; has "more slowly"; layout '[["muse_sm61",[0],"1"]]'; ok "1080 Ti: Muse, image encoder on the CPU, note about the desktop"
 FAKE_GPUS="Tesla P100-PCIE-16GB|6.0|16384|5" ex "$TS" setup --yes; [ $RC = 0 ] || bad "one P100"; layout '[["muse_sm60",[0],"0"]]'; ok "one P100: Muse"

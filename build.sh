@@ -1,6 +1,6 @@
 #!/bin/bash
 # SPDX-License-Identifier: MPL-2.0
-# Builds the engines into bin/.   ./build.sh [muse_sm61] [muse_sm60] [muse_tp] [qwen4_sm61] [cascade_sm61]     (default: all)
+# Builds the engines into bin/.   ./build.sh [muse_sm61] [muse_sm60] [muse_tp] [qwen4_sm61] [cascade_sm61] [nemo_sm61]     (default: all)
 # Uses the tools fetched by scripts/toolchain.sh (run automatically; nothing is installed on the system, no root needed).
 # env: TOOLCHAIN=folder (default .toolchain)   JOBS=number of parallel jobs (default: all cores, at most one per 2 GB of memory)
 set -euo pipefail
@@ -23,6 +23,16 @@ build_llama() {
   || { grep -nE 'error|Error' "$U/obj/llama.log" | head; echo "llama.cpp: build failed, see obj/llama.log"; exit 1; }
   touch "$B/.done"; }
 
+# llama.cpp's processor part once more with AVX2, only for NemoChonk: the processor computes a share of that model
+build_cpu2() {
+  [ ! -f "$B-avx2/.done" ] || return 0
+  cmake -S "$L" -B "$B-avx2" -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+    -DGGML_CUDA=OFF -DGGML_CCACHE=OFF -DGGML_NATIVE=OFF -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON \
+    -DGGML_OPENMP=OFF -DLLAMA_OPENSSL=OFF -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_UI=OFF > "$U/obj/cpu2.log" 2>&1 \
+  && cmake --build "$B-avx2" -j "$J" --target ggml-cpu >> "$U/obj/cpu2.log" 2>&1 \
+  || { grep -nE 'error|Error' "$U/obj/cpu2.log" | head; echo "llama.cpp (AVX2): build failed, see obj/cpu2.log"; exit 1; }
+  touch "$B-avx2/.done"; }
+
 
 INC="-I$L/ggml/include -I$L/ggml/src"
 SINC="-I$L/include -I$L/ggml/include -I$L/common -I$L/vendor -I$L/tools/server -I$L/tools/mtmd"
@@ -41,7 +51,7 @@ compile() {   # NAME SM KERNEL_SOURCE SERVER_SOURCE COMMON_KERNELS DEFINES [SECO
 
 link() {   # NAME COMMON_KERNELS OUTPUT
   local O="$U/obj/$1" objs lib=""; objs="$O/server.o $O/engine.o"; for k in $2; do objs="$objs $O/$k.o"; done
-  for a in server-context mtmd llama-common llama-common-base llama ggml ggml-cuda ggml-cpu ggml-base cpp-httplib vendor-hash vendor-wuffs; do lib="$lib $(find "$B" -name "lib$a.a" | head -1)"; done
+  for a in server-context mtmd llama-common llama-common-base llama ggml ggml-cuda ggml-cpu ggml-base cpp-httplib vendor-hash vendor-wuffs; do local from="$B"; [ "$1.$a" != nemo_sm61.ggml-cpu ] || from="$B-avx2"; lib="$lib $(find "$from" -name "lib$a.a" | head -1)"; done
   # cudart, libstdc++ and libgcc are linked in; cublas is loaded from ../lib
   "$NVCC" -ccbin "$CXX" -o "$U/bin/$3" $objs -Xlinker --start-group $lib -Xlinker --end-group -L"$T/stub" -L"$T/cuda/lib" -lcublas -lcublasLt -lcuda -lpthread -ldl -lrt \
     -Xcompiler -static-libstdc++ -Xcompiler -static-libgcc -Xlinker --as-needed -Xlinker -rpath -Xlinker '$ORIGIN/../lib' -Xlinker -rpath-link -Xlinker "$T/cuda/lib"
@@ -59,11 +69,12 @@ engine() {   # STEP NAME
   qwen4_sm61) set -- "$1" qwen4_sm61 61 backends/qwen4_sm61/engine_qwen4.cu backends/qwen4_sm61/server.cpp "" "" pe-qwen4-sm61 ;;
   # Cascade: a P100-class card may help with long prompts, so its common kernels are built for both kinds of cards
   cascade_sm61) set -- "$1" cascade_sm61 61 backends/cascade_sm61/engine_cascade.cu backends/cascade_sm61/server.cpp "$K" "" pe-cascade-sm61 ;;
+  nemo_sm61) set -- "$1" nemo_sm61 61 backends/nemo_sm61/engine_nemo.cu backends/nemo_sm61/server.cpp "" "-Xcompiler -mavx2 -Xcompiler -mfma -Xcompiler -mf16c -Xcompiler -mbmi2" pe-nemo-sm61 ;;
   *) echo "unknown engine: $2"; return 1 ;; esac
   if [ "$1" = compile ]; then local two=""; [ "$2" != cascade_sm61 ] || two=60; compile "${@:2:6}" "$two"; else link "$2" "$6" "$8"; fi; }
 
-[ $# -gt 0 ] || set -- muse_sm61 muse_sm60 muse_tp qwen4_sm61 cascade_sm61
-build_llama & W=$!
+[ $# -gt 0 ] || set -- muse_sm61 muse_sm60 muse_tp qwen4_sm61 cascade_sm61 nemo_sm61
+{ build_llama; case " $* " in *" nemo_sm61 "*) build_cpu2 ;; esac; } & W=$!
 R=0; for b in "$@"; do engine compile "$b" || R=1; done
 wait $W || R=1; [ $R = 0 ] || exit 1
 for b in "$@"; do engine link "$b"; done
