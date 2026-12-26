@@ -148,6 +148,18 @@ The number of processor cores matters for NemoChonk. With the engine limited to 
 
 After a start, Qwen4 first loads its n-gram table (22 GB) into free memory. That takes less than a minute from a fast SSD and longer from a hard disk. Until it is done, or if there is not enough free memory for all of it, Qwen4 writes more slowly. The monitor page shows the state.
 
+### Even faster when text repeats (Qwen4)
+
+The setting "Guess the next word" lets Qwen4 guess the next word from the text so far and check the guess in the same step. Wrong guesses are thrown away, so the answers do not get worse. It is new and off by default. Tokens per second, one request:
+
+| Text | Off | On |
+| --- | --- | --- |
+| Copying a list | 90 | 121 |
+| Agent-style tasks with code (4 prompts) | 92 | 97 |
+| Normal chat (4 prompts) | 90 | 90 |
+
+It works with up to three requests at the same time and needs about 130 MB of card memory.
+
 ### Even faster, slightly less exact
 
 The numbers above are with the exact settings, which are the default. If you can live with a very small loss in accuracy, you can switch on more speed in the settings on the monitor page:
