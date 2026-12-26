@@ -65,6 +65,17 @@
       "quality": "Probably a very minor loss in accuracy (not measured)"
     },
     {
+      "env": "PE_DRAFT",
+      "label": "Guess the next word",
+      "type": "bool",
+      "default": "0",
+      "recommended": "1",
+      "experimental": true,
+      "description": "Guesses the next word from the text so far and checks the guess together with the current word. Wrong guesses are thrown away. Works while 1 to 3 agents are writing; needs about 130 MB of video memory.",
+      "effect": "Boosts decode where text repeats, for example when code or a list is copied; almost no change in normal chat",
+      "quality": "No loss"
+    },
+    {
       "env": "PE_DECODE_SHARE",
       "label": "Decode share while a prompt is processed",
       "type": "number",

@@ -83,7 +83,9 @@ void prefill(int s, const int* t, int n, int p0) { if ((int)TK[s].size() != p0) 
     if (n <= FEW) { for (int k = 0; k < n; k++) { if (g_cold) host_embed(M, TK[s], p0 + k, nullptr); host_embed(M, TK[s], p0 + k, he); CK(cudaMemcpyAsync(W.emb, he, 2 * E * 4, cudaMemcpyHostToDevice, st)); decode(M, W, S[s], p0 + k, st); CK(cudaStreamSynchronize(st)); } return; }
     ::prefill(M, Pb, S[s], TK[s], p0, n, st); CK(cudaStreamSynchronize(st)); }
 void fetch_logits(int row, float* out) { CK(cudaMemcpy(out, W.logits + (size_t)row * M.nvocab, (size_t)M.nvocab * 4, cudaMemcpyDeviceToHost)); }
-void prefill_topk(int s, const int* t, int n, int p0, float* v, int* i) { prefill(s, t, n, p0); if (n > FEW) head(M, Pb, W, n - 1, st); top(1, v, i); }
+static const float *g_dx, *g_dr;
+void prefill_topk(int s, const int* t, int n, int p0, float* v, int* i) { g_dx = W.X; g_dr = W.mix; prefill(s, t, n, p0); if (n > FEW) head(M, Pb, W, n - 1, st); top(1, v, i); }
 void decode_topk(int nc, const int* sl, const int* t, const int* pos, float* v, int* i) { Slot* sp[4]; for (int c = 0; c < nc; c++) { auto& k = TK[sl[c]]; if ((int)k.size() != pos[c]) { fprintf(stderr, "decode: slot %d is at %zu, not %d\n", sl[c], k.size(), pos[c]); abort(); } k.push_back(t[c]); rope_text(S[sl[c]], 1); sp[c] = &S[sl[c]]; if (g_cold) host_embed(M, k, pos[c], nullptr); host_embed(M, k, pos[c], he + (size_t)c * 2 * E); }
     CK(cudaMemcpyAsync(nc == 1 ? W.emb : Pb.emb, he, (size_t)nc * 2 * E * 4, cudaMemcpyHostToDevice, st)); if (nc == 1) decode(M, W, *sp[0], pos[0], st); else if (nc == 2) decode_n<2>(M, Pb, W, sp, pos, st); else if (nc == 3) decode_n<3>(M, Pb, W, sp, pos, st); else decode_n<4>(M, Pb, W, sp, pos, st); top(nc, v, i); }
 }
+#include "draft.cuh"

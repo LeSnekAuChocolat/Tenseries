@@ -6,6 +6,7 @@
 // A prefix may come from any slot, also a busy one: agents with the same system prompt share it.
 // usage: qe-server MODEL [PORT=18095] [KV_POOL_TOKENS=614400, shared by all slots] [SLOTS=4]; env PE_SLOT_CTX (most tokens of one slot; default the whole pool), PE_NGRAM (n-gram GGUF), PE_API_KEY, PE_MODEL_NAME (comma list: aliases)
 #include "../../common/video.h"
+#include "../../common/lookup.h"
 #include "engine_api.h"
 #include "../../common/cpu.h"
 #include "../../common/live.h"
@@ -132,7 +133,19 @@ static llama_token sample_gs(common_sampler* gs, const float* v, const int* t, i
 }
 
 // ---------------------------------------------------------------- scheduler
+// Guessed tokens (env PE_DRAFT=1: from the text so far; with PE_DRAFT_DIR also from a trained head). The token is always chosen as without them; a guess only saves the next step if it is
+// the same token, so the answers keep their distribution. Rates: how often guesses of this kind were right in this answer, also those that were not used
+static bool g_drafts = false; static int64_t g_guess_us = 0;   // time spent on finding guesses, counted as writing time
+static float g_draft_min = 0.46f;   // a guess costs 0.44 of the time it can save (measured, 1 to 3 agents)
+struct Guess { Lookup L; double pl[6], ph[6]; int tok[2], cls[2]; long n = 0, used = 0, right = 0;
+    void start() { L.clear(); const double a[6] = {0, .4, .5, .6, .75, .85}, b[6] = {.35, .45, .5, .6, .75, .88}; std::copy(a, a + 6, pl); std::copy(b, b + 6, ph); tok[0] = tok[1] = -1; n = used = right = 0; }
+    void seen(int x) { for (int k = 0; k < 2; k++) if (tok[k] >= 0) { double& p = (k ? ph : pl)[cls[k]]; p += 0.08 * ((tok[k] == x) - p); } tok[0] = tok[1] = -1; L.push(x); n++; }
+    void next(int row, int x) { const int64_t t0 = ggml_time_us(); struct T { int64_t t; ~T() { g_guess_us += ggml_time_us() - t; } } tm{t0}; int len; const int at = L.find(&len); if (at >= 0) { tok[0] = L.t[at]; cls[0] = LookupStat::cls(len); if (tok[0] < 0) tok[0] = -1; }
+        if (pe::draft_head()) { float m; tok[1] = pe::draft_next(row, x, &m); cls[1] = (m >= .6f) + (m >= 1.f) + (m >= 1.4f) + (m >= 2.4f) + (m >= 4.f); } }
+    int best(double* p) const { const double a = tok[0] >= 0 ? pl[cls[0]] : 0, b = tok[1] >= 0 ? ph[cls[1]] : 0; *p = std::max(a, b); return a >= b ? tok[0] : tok[1]; } };
+
 struct Slot {
+    Guess guess;
     std::shared_ptr<Request> r;
     server_tokens cache;          // tokens whose K/V are in this slot (prompt + generated, without the last sampled token)
     std::vector<int> marks;        // prompt positions where a snapshot is taken (ascending)
@@ -153,6 +166,7 @@ static std::vector<Slot>* g_slots = nullptr;
 static void kv_rank(const Slot& s, int rank) { pe::kv_use((int)(&s - g_slots->data()), rank); }   // how hot the slot is: 0 idle, 1 reading its prompt, 2 writing
 static void finish(Slot& s, bool limit) {
     kv_rank(s, 0); auto& r = *s.r;
+    if (g_drafts && s.gen) fprintf(stderr, "drafts: %ld tokens, %ld guesses checked, %ld right\n", s.guess.n, s.guess.used, s.guess.right);
     { std::lock_guard<std::mutex> lk(r.mu); r.limit = limit; r.done = true; if (s.gen) r.stats.update_gen_last(); }
     r.cv.notify_all();
     if (s.gs) { common_sampler_free(s.gs); s.gs = nullptr; }
@@ -287,7 +301,7 @@ static void scheduler() {
             for (int c = 0; c < S; c++) if (!slots[c].r && (dst < 0 || slots[c].last_use < slots[dst].last_use)) dst = c;
             if (src >= 0 && !slots[src].r) {   // ... or the source itself, if the request goes on with its conversation or little of it is lost
                 const int L = (int)slots[src].cache.size(), np = std::min(slots[src].np, L); const bool empty = slots[dst].cache.size() == 0;
-                if (com >= np - 8 || (empty ? L - pos <= 256 : np - pos <= JOIN)) dst = src;
+                if (com >= np - 8 || (pos * 2 >= np && (empty ? L - pos <= 256 : np - pos <= JOIN))) dst = src;
             }
             if (!pos) src = dst;
             pe::kv_use(dst, 1);
@@ -390,6 +404,7 @@ static void scheduler() {
                 if (s.gs) { if (!next_gs(s, cv.data(), ct.data(), NK, 0)) break; }
                 else s.last = sample_cand(std::vector<float>(cv.begin(), cv.begin() + NK), ct.data(), NK, s.r->params.sampling, {}, s.rng);
                 push_tok(s, s.last);
+                if (g_drafts) { s.guess.start(); for (int k = 0; k < n; k++) s.guess.L.push(P[k]); s.guess.seen(s.last); s.guess.n = 0; s.guess.next(0, s.last); }
             }
             break;
         }
@@ -406,20 +421,29 @@ static void scheduler() {
         for (int c = 0; c < S; c++) if (slots[c].r && slots[c].gen) { cols.push_back(c); toks.push_back(slots[c].last); pos.push_back((int)slots[c].cache.size()); }
         if (cols.empty()) { if (waiting && !worked) std::this_thread::sleep_for(std::chrono::milliseconds(2)); continue; }
         const int nc = (int)cols.size();
+        int nd = 0, par[2], dt[2];   // guesses worth checking, the likeliest first
+        if (g_drafts && nc < 4) { double p[4]; int g[4]; for (int i = 0; i < nc; i++) { Slot& s = slots[cols[i]]; g[i] = s.guess.best(&p[i]); const int np = s.r->params.n_predict; if (g[i] < 0 || p[i] < g_draft_min || (np >= 0 && (int)s.r->toks.size() + 2 > np) || pos[i] + 3 >= NCTX) p[i] = 0; }
+            while (nd < 2 && nc + nd < 4) { int b = -1; for (int i = 0; i < nc; i++) if (p[i] > 0 && (b < 0 || p[i] > p[b])) b = i; if (b < 0) break; p[b] = 0; if (!pe::kv_ensure(cols[b], pos[b] + 2)) continue; par[nd] = b; dt[nd++] = g[b]; } }
         pe::kv_balance(); const int64_t t0 = ggml_time_us();
-        pe::decode_topk(nc, cols.data(), toks.data(), pos.data(), cv.data(), ct.data());
-        live::decode(nc, ggml_time_us() - t0);
-        dec_budget -= (ggml_time_us() - t0) * 1e-6;
-        for (int i = 0; i < nc; i++) {
-            Slot& s = slots[cols[i]];
+        if (g_drafts) pe::decode_drafts(nc, cols.data(), toks.data(), pos.data(), nd, par, dt, cv.data(), ct.data()); else pe::decode_topk(nc, cols.data(), toks.data(), pos.data(), cv.data(), ct.data());
+        const int64_t t1 = ggml_time_us(); dec_budget -= (t1 - t0) * 1e-6; int nright = 0;
+        auto take = [&](Slot& s, int row) {   // s.last is in the cache now; choose the token after it. false: the request has ended
             { std::lock_guard<std::mutex> lk(g_slots_mu); s.cache.push_back(s.last); }
-            if (s.gs) { if (next_gs(s, cv.data() + (size_t)i * NK, ct.data() + (size_t)i * NK, NK, i)) push_tok(s, s.last); continue; }
+            if (s.gs) { if (!next_gs(s, cv.data() + (size_t)row * NK, ct.data() + (size_t)row * NK, NK, row)) return false; push_tok(s, s.last); return true; }
             const auto& sp = s.r->params.sampling;
             std::vector<llama_token> hist;
             if (sp.penalty_present != 0.f || sp.penalty_freq != 0.f || sp.penalty_repeat != 1.f) { std::lock_guard<std::mutex> lk(s.r->mu); hist = s.r->toks; }
-            s.last = sample_cand(std::vector<float>(cv.begin() + (size_t)i * NK, cv.begin() + (size_t)(i + 1) * NK), ct.data() + (size_t)i * NK, NK, sp, hist, s.rng);
-            push_tok(s, s.last);
+            s.last = sample_cand(std::vector<float>(cv.begin() + (size_t)row * NK, cv.begin() + (size_t)(row + 1) * NK), ct.data() + (size_t)row * NK, NK, sp, hist, s.rng);
+            push_tok(s, s.last); return true;
+        };
+        for (int i = 0; i < nc; i++) {
+            Slot& s = slots[cols[i]]; int k = -1, row = i; for (int j = 0; j < nd; j++) if (par[j] == i) k = j;
+            bool on = take(s, i); if (g_drafts && on) s.guess.seen(s.last);
+            if (k >= 0) { const bool ok = on && s.last == dt[k] && !llama_vocab_is_eog(g_vocab, s.last); pe::draft_settle(k, cols[i], ok); if (on) { s.guess.used++; s.guess.right += ok; }
+                if (ok) { nright++; row = nc + k; on = take(s, row); if (on) s.guess.seen(s.last); } }
+            if (g_drafts && on) s.guess.next(row, s.last);
         }
+        live::decode(nc + nright, t1 - t0 + g_guess_us); g_guess_us = 0;
     }
 }
 
@@ -633,6 +657,9 @@ int main(int argc, char** argv) { cpu::rest();
     for (int t = 0; t < llama_vocab_n_tokens(g_vocab); t++) if (llama_vocab_is_eog(g_vocab, t)) g_bias_eog.push_back({t, -INFINITY});
     { llama_token t[8]; if (llama_tokenize(g_vocab, "<|im_start|>", 12, t, 8, false, true) == 1) g_im_start = t[0]; if (llama_tokenize(g_vocab, "system", 6, t, 8, false, false) == 1) g_system = t[0]; if (llama_tokenize(g_vocab, "<tool_call>", 11, t, 8, false, true) == 1) g_tool_call = t[0]; }
     if (!pe::init(argv[1], ctx, getenv("PE_SLOT_CTX") ? atoi(getenv("PE_SLOT_CTX")) : 0, nslots)) { fprintf(stderr, "engine init failed\n"); return 1; }
+    if (const char* v = getenv("PE_DRAFT"); v && atoi(v)) {   // the head: PE_DRAFT_DIR, else ~/.local/state/tenseries/heads/<model> if that exists, else guesses from the text only
+        std::string d = getenv("PE_DRAFT_DIR") ? getenv("PE_DRAFT_DIR") : ""; if (d.empty() && getenv("HOME")) { d = std::string(getenv("HOME")) + "/.local/state/tenseries/heads/qwen4-35b-a3b"; if (access((d + "/head.safetensors").c_str(), R_OK)) d.clear(); }
+        g_drafts = pe::draft_init(d.c_str(), 0); if (!g_drafts && !d.empty()) g_drafts = pe::draft_init("", 0); if (getenv("PE_DRAFT_MIN")) g_draft_min = atof(getenv("PE_DRAFT_MIN")); }
     static const std::string marker = get_media_marker();
     if (argc > 5 && argv[5][0]) {   // vision encoder, on the engine's card
         mtmd_context_params p = mtmd_context_params_default();

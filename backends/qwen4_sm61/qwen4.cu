@@ -138,11 +138,11 @@ __global__ void k_mix(const float* __restrict__ xn, const float* __restrict__ ga
 
 // linear attention (gated delta net), one block of 512 threads per value head. h[0..3]: qkv inputs at t, t-1, t-2, t-3.
 // The rank-1 update of token t is kept pending (kp, dp) and folded into the state when token t+1 reads it: one pass over the state.
-struct GSlot { const float* h[4]; float *S, *pend; };   // h[0..3]: qkv inputs at t, t-1, t-2, t-3 of this sequence
+struct GSlot { const float* h[4]; float *S, *pend, *So, *pendo; };   // h[0..3]: qkv inputs at t, t-1, t-2, t-3 of this sequence
 struct GSlots { GSlot s[4]; };
 __global__ void k_gdn(GSlots G, const float* __restrict__ cw, const float* __restrict__ ba, const float* __restrict__ dtb, const float* __restrict__ sa, const float* __restrict__ nw,
         float eps, uint4* __restrict__ q, float* __restrict__ qs) {   // blocks: 32 heads per slot
-    const int slot = blockIdx.x / SHV; const GSlot H = G.s[slot]; float* __restrict__ S = H.S; float* __restrict__ pend = H.pend; ba += slot * 64; q += slot * (ZD / 32) * 4; qs += slot * (ZD / 32);
+    const int slot = blockIdx.x / SHV; const GSlot H = G.s[slot]; const float* S = H.S; const float* pend = H.pend; float* So = H.So; float* pendo = H.pendo; ba += slot * 64; q += slot * (ZD / 32) * 4; qs += slot * (ZD / 32);
     __shared__ float red[32], sq[SD], sk[SD], sv[SD], skp[SD], pa[4][SD], pb[4][SD];
     const int v = blockIdx.x % SHV, j = threadIdx.x & 127, g4 = threadIdx.x >> 7, hk = v % SHK;
     auto conv = [&](int c) { const float4 w = ((const float4*)cw)[c]; return silu(H.h[3][c] * w.x + H.h[2][c] * w.y + H.h[1][c] * w.z + H.h[0][c] * w.w); };
@@ -153,18 +153,18 @@ __global__ void k_gdn(GSlots G, const float* __restrict__ cw, const float* __res
     __syncthreads();
     const float gate = __expf(log1pf(__expf(-fabsf(ba[SHV + v] + dtb[v]))) * sa[v] + fmaxf(ba[SHV + v] + dtb[v], 0.f) * sa[v]);   // exp(softplus(alpha + b) * a)
     const float beta = sigm(ba[v]), dp = pend[v * 2 * SD + SD + j];
-    float s1 = 0.f, s2 = 0.f; float* Sv = S + (size_t)v * SD * SD;
+    float s1 = 0.f, s2 = 0.f; const float* Sv = S + (size_t)v * SD * SD; float* Svo = So + (size_t)v * SD * SD;
     for (int i = g4 * 32; i < g4 * 32 + 32; i += 8) { float t[8];
 #pragma unroll
         for (int u = 0; u < 8; u++) t[u] = Sv[(i + u) * SD + j];
 #pragma unroll
-        for (int u = 0; u < 8; u++) { const float z = fmaf(skp[i + u], dp, t[u]) * gate; Sv[(i + u) * SD + j] = z; s1 = fmaf(z, sk[i + u], s1); s2 = fmaf(z, sq[i + u], s2); } }
+        for (int u = 0; u < 8; u++) { const float z = fmaf(skp[i + u], dp, t[u]) * gate; Svo[(i + u) * SD + j] = z; s1 = fmaf(z, sk[i + u], s1); s2 = fmaf(z, sq[i + u], s2); } }
     pa[g4][j] = s1; pb[g4][j] = s2;
     float kq = bsum(g4 == 0 ? sk[j] * sq[j] : 0.f, red);
     if (g4 == 0) {
         const float del = (sv[j] - (pa[0][j] + pa[1][j] + pa[2][j] + pa[3][j])) * beta;
         float o = (pb[0][j] + pb[1][j] + pb[2][j] + pb[3][j] + del * kq) * 0.08838834764831845f;
-        pend[v * 2 * SD + j] = sk[j]; pend[v * 2 * SD + SD + j] = del;
+        pendo[v * 2 * SD + j] = sk[j]; pendo[v * 2 * SD + SD + j] = del;
         x = o; a = wsum(o * o); if (!(j & 31)) red[16 + (j >> 5)] = a; }
     __syncthreads();
     if (g4 == 0) { x *= rsqrtf((red[16] + red[17] + red[18] + red[19]) / SD + eps) * nw[j] * sigm(H.h[0][QKV + v * SD + j]); act_store(x, q, qs, (v * SD + j) >> 5); }
@@ -366,7 +366,7 @@ static void decode(Model& m, Work& w, Slot& sl, int pos, cudaStream_t st) {
         hc_mix(m, w, l.ha, u, w.inj, st); if (g_dumping && il) dump("l_last-" + std::to_string(il - 1) + (il == m.ple_il ? "+ple" : ""), w.X + 3 * E, E);
         if (l.rec) { float* h[4]; for (int i = 0; i < 4; i++) h[i] = sy.hist + (size_t)((pos - i) & 3) * (QKV + ZD);
             auto sa = side(0, st); gemv(l.qkvz, w.aM, h[0], st); P("qkvz", st); fgemv(l.ba, w.mix, w.ba, sa); join(0, st); P("beta_alpha", st); dump("z" + s, h[0] + QKV, ZD);
-            k_gdn<<<SHV, 512, 0, st>>>(GSlots{{{{h[0], h[1], h[2], h[3]}, sy.S, sy.pend}}}, l.cw, w.ba, l.dtb, l.sa, l.nw, m.eps, w.aO.q, w.aO.s); P("gdn", st);
+            k_gdn<<<SHV, 512, 0, st>>>(GSlots{{{{h[0], h[1], h[2], h[3]}, sy.S, sy.pend, sy.S, sy.pend}}}, l.cw, w.ba, l.dtb, l.sa, l.nw, m.eps, w.aO.q, w.aO.s); P("gdn", st);
         } else {
             auto sa = side(0, st); gemv(l.q, w.aM, w.qg, st); P("attn_q", st); fgemv(l.kvi, w.mix, w.kvi, sa); join(0, st); P("attn_kv+idx", st);
             ARows ar{{sy.c}, {pos}, 0}; dec_rope(ar, 0, sl, pos); p_qk<<<NH + NKV, 256, 0, st>>>(w.qg, l.q.ks, w.kvi, l.an, ar, 1, m.eps, m.base, w.q, w.qs); p_idx<<<IH + 1, 128, 0, st>>>(w.kvi, l.an, ar, 1, m.eps, m.base, w.iq); p_ik<<<1, 128, 0, st>>>(w.kvi, ar, 1); P("qk+idx prep", st);
@@ -488,7 +488,7 @@ template <int NC> static void decode_n(Model& m, Pre& p, Work& w, Slot* const* s
     for (int il = 0; il < m.nl; il++) { Layer& l = m.L[il];
         if (il == m.ple_il) { upd(nullptr, nullptr); ko = 0; fgemv(m.ple, p.emb + E, p.kv, st, NC, 2 * E); for (int c = 0; c < NC; c++) k_ple<<<HC, 512, 0, st>>>(p.X + c * HD, p.kv + c * (HD + E), m.pnk, m.pnq, m.pnc, m.pcw, sl[c]->phist, pos[c], m.eps); P("ple", st); }
         mix(l.ha);
-        if (l.rec) { GSlots G{}; Cols y; for (int c = 0; c < NC; c++) { SLayer& s = sl[c]->L[il]; for (int i = 0; i < 4; i++) G.s[c].h[i] = s.hist + (size_t)((pos[c] - i) & 3) * RW; G.s[c].S = s.S; G.s[c].pend = s.pend; y.p[c] = s.hist + (size_t)(pos[c] & 3) * RW; }
+        if (l.rec) { GSlots G{}; Cols y; for (int c = 0; c < NC; c++) { SLayer& s = sl[c]->L[il]; for (int i = 0; i < 4; i++) G.s[c].h[i] = s.hist + (size_t)((pos[c] - i) & 3) * RW; G.s[c].S = G.s[c].So = s.S; G.s[c].pend = G.s[c].pendo = s.pend; y.p[c] = s.hist + (size_t)(pos[c] & 3) * RW; }
             gemvn<NC>(p, l.qkvz, p.aM, nullptr, st, &y); P("qkvz", st); fgemv(l.ba, p.mix, p.ba, st, NC, E); P("beta_alpha", st); k_gdn<<<SHV * NC, 512, 0, st>>>(G, l.cw, p.ba, l.dtb, l.sa, l.nw, m.eps, p.aO.q, p.aO.s); P("gdn", st);
         } else { gemvn<NC>(p, l.q, p.aM, p.qg, st); P("attn_q", st); fgemv(l.kvi, p.mix, p.kvi, st, NC, E); P("attn_kv+idx", st);
             ARows ar{}; ar.multi = 1; bool anyrp = false; for (int c = 0; c < NC; c++) anyrp |= !sl[c]->rp.empty(); int np = 0, tl = 0; for (int c = 0; c < NC; c++) { ar.c[c] = sl[c]->L[il].c; ar.pos[c] = pos[c]; if (anyrp) dec_rope(ar, c, *sl[c], pos[c]); const int n = (pos[c] + 1) / KPOOL; np = std::max(np, n); tl = std::max(tl, std::min(n, TOPK / KPOOL) + ((pos[c] + 1) % KPOOL > 0)); } const int nch = (tl + 15) / 16;
@@ -504,6 +504,37 @@ template <int NC> static void decode_n(Model& m, Pre& p, Work& w, Slot* const* s
         gemvn<NC>(p, l.sg, p.aM, p.ysg, st); if (l.smerge) p_ffact<<<NC * 4, 128, 0, st>>>(p.ysg, NC, p.aS.q, p.aS.s, 0); else { gemvn<NC>(p, l.su, p.aM, p.ysu, st); p_ffact2<<<NC * 4, 128, 0, st>>>(p.ysg, p.ysu, NC, p.aS.q, p.aS.s, 0); } gemvn<NC>(p, l.sd, p.aS, p.ysd, st); p_dot<<<1, 128, 0, st>>>(p.mix, l.gsh, NC, p.gsh); P("shared expert", st);
         u = PUpd{p.yd, w.ident, p.wE, p.ysd, p.gsh, p.inj}; ko = 8; }
     upd(nullptr, nullptr); for (int c = 0; c < NC; c++) k_update_norm<<<HC, 512, 0, st>>>(p.X + c * HD, Upd{}, m.hgamma, m.eps, p.X + c * HD, nullptr, nullptr);
+    fgemv(m.hdown, p.X, p.lo, st, NC, HD); for (int c = 0; c < NC; c++) k_lo<<<1, LR, 0, st>>>(p.lo + c * LR, 1, LR, p.ba + c * LR, nullptr, nullptr); fgemv(m.hup, p.ba, p.gate, st, NC, LR); for (int c = 0; c < NC; c++) k_mix<<<8, 256, 0, st>>>(p.X + c * HD, p.gate + c * HD, p.mix + c * E, p.aM.q + c * (E / 32) * 4, p.aM.s + c * (E / 32)); P("head mix", st);
+    gemvn<NC>(p, m.out, p.aM, w.logits, st); P("lm_head", st); for (int c = 0; c < NC; c++) k_argmax<<<256, 256, 0, st>>>(w.logits + (size_t)c * m.nvocab, m.nvocab, w.pv + c * 256, w.pi + c * 256); P("argmax", st); CK(cudaGetLastError()); }
+struct Alt { std::vector<float*> S[2], pend[2]; float *old, *X; };   // second state buffers for up to 2 drafts, displaced history rows, output streams before the last norm
+static Alt new_alt(const Model& m) { Alt a; for (int k = 0; k < 2; k++) for (auto& l : m.L) { a.S[k].push_back(l.rec ? dmalloc<float>(SHV * SD * SD) : nullptr); a.pend[k].push_back(l.rec ? dmalloc<float>(SHV * 2 * SD) : nullptr); } a.old = dmalloc<float>(2 * (QKV + ZD)); a.X = dmalloc<float>(4 * HD); return a; }
+template <int NC> static void decode_d(Model& m, Pre& p, Work& w, Slot* const* sl, const int* pos, int nP, const int* par, Alt& A, cudaStream_t st) { const int nD = NC - nP;
+    const int gE = std::min(g_nsm * 16, NC * E / 128), gL = std::min(g_nsm * 16, NC * 2); PUpd u{}; int ko = 0; const size_t RW = QKV + ZD; P("start", st); p_embed<<<gE, 128, 0, st>>>(p.emb, 2 * E, NC, p.X); P("embed", st);
+    auto upd = [&](const float* gamma, const float4* wi) { if (ko == 0) p_update<0><<<gE, 128, 0, st>>>(p.X, u, gamma, NC, p.aH.q, p.aH.s, p.ss, wi, p.pi, 0); else if (ko == 1) p_update<1><<<gE, 128, 0, st>>>(p.X, u, gamma, NC, p.aH.q, p.aH.s, p.ss, wi, p.pi, 0); else p_update<8><<<gE, 128, 0, st>>>(p.X, u, gamma, NC, p.aH.q, p.aH.s, p.ss, wi, p.pi, 0); P("update", st); };
+    auto mix = [&](const HCW& h) { upd(h.gamma, h.wi); p_rs<<<NC, 128, 0, st>>>(p.ss, m.eps, NC, p.aH.s, p.rs, p.pi, p.ps); P("rs", st); gemvn<NC>(p, h.down, p.aH, p.lo, st); P("hc_down", st); p_lo<<<gL, 128, 0, st>>>(p.lo, p.ps, NC, p.aL.q, p.aL.s, p.inj, 0); P("lo", st);
+        QM up; up.type = 8; up.K = LR; up.N = HD; up.F = 4; up.w = h.up; gemvn<NC>(p, up, p.aL, p.gate, st); P("hc_up", st); p_mix<<<gE, 128, 0, st>>>(p.X, h.gamma, p.rs, p.gate, NC, p.mix, p.aM.q, p.aM.s, 0); P("mix", st); };
+    for (int il = 0; il < m.nl; il++) { Layer& l = m.L[il];
+        if (il == m.ple_il) { upd(nullptr, nullptr); ko = 0; fgemv(m.ple, p.emb + E, p.kv, st, NC, 2 * E); for (int c = 0; c < NC; c++) k_ple<<<HC, 512, 0, st>>>(p.X + c * HD, p.kv + c * (HD + E), m.pnk, m.pnq, m.pnc, m.pcw, sl[c]->phist, pos[c], m.eps); P("ple", st); }
+        mix(l.ha);
+        if (l.rec) { GSlots G{}, H{}; Cols y; for (int c = 0; c < NC; c++) { SLayer& s = sl[c]->L[il]; GSlot& g = c < nP ? G.s[c] : H.s[c - nP]; for (int i = 0; i < 4; i++) g.h[i] = s.hist + (size_t)((pos[c] - i) & 3) * RW; g.S = g.So = s.S; g.pend = g.pendo = s.pend; y.p[c] = s.hist + (size_t)(pos[c] & 3) * RW;
+                if (c >= nP) { const int k = c - nP; CK(cudaMemcpyAsync(A.old + k * RW, y.p[c], RW * 4, cudaMemcpyDeviceToDevice, st)); G.s[par[c]].h[3] = A.old + k * RW; g.So = A.S[k][il]; g.pendo = A.pend[k][il]; } }   // the draft's row takes the place of the oldest row of its parent
+            gemvn<NC>(p, l.qkvz, p.aM, nullptr, st, &y); P("qkvz", st); fgemv(l.ba, p.mix, p.ba, st, NC, E); P("beta_alpha", st); k_gdn<<<SHV * nP, 512, 0, st>>>(G, l.cw, p.ba, l.dtb, l.sa, l.nw, m.eps, p.aO.q, p.aO.s); P("gdn", st);
+            if (nD) k_gdn<<<SHV * nD, 512, 0, st>>>(H, l.cw, p.ba + nP * 64, l.dtb, l.sa, l.nw, m.eps, p.aO.q + nP * (ZD / 32) * 4, p.aO.s + nP * (ZD / 32)); P("gdn draft", st);
+        } else { gemvn<NC>(p, l.q, p.aM, p.qg, st); P("attn_q", st); fgemv(l.kvi, p.mix, p.kvi, st, NC, E); P("attn_kv+idx", st);
+            ARows ar{}; ar.multi = 1; bool anyrp = false; for (int c = 0; c < NC; c++) anyrp |= !sl[c]->rp.empty(); int np = 0, tl = 0; for (int c = 0; c < NC; c++) { ar.c[c] = sl[c]->L[il].c; ar.pos[c] = pos[c]; if (anyrp) dec_rope(ar, c, *sl[c], pos[c]); const int n = (pos[c] + 1) / KPOOL; np = std::max(np, n); tl = std::max(tl, std::min(n, TOPK / KPOOL) + ((pos[c] + 1) % KPOOL > 0)); } const int nch = (tl + 15) / 16;
+            p_qk<<<(NH + NKV) * NC, 256, 0, st>>>(p.qg, 1, p.kvi, l.an, ar, NC, m.eps, m.base, p.q, p.qs); p_idx<<<(IH + 1) * nP, 128, 0, st>>>(p.kvi, l.an, ar, nP, m.eps, m.base, p.iq); p_ik<<<1, 128, 0, st>>>(p.kvi, ar, nP);
+            if (nD) { ARows ad{}; ad.multi = 1; ad.mp = ar.mp; for (int c = 0; c < nD; c++) { ad.c[c] = ar.c[nP + c]; ad.pos[c] = ar.pos[nP + c]; ad.cur[c] = ar.cur[nP + c]; ad.first[c] = ar.first[nP + c]; } p_idx<<<(IH + 1) * nD, 128, 0, st>>>(p.kvi + nP * 1664, l.an, ad, nD, m.eps, m.base, p.iq + nP * IH * IDIM); p_ik<<<1, 128, 0, st>>>(p.kvi + nP * 1664, ad, nD); } P("qk+idx prep", st);
+            if (np > TOPK / KPOOL) { const int nt = (np + SPB - 1) / SPB; p_score1<<<NC * nt, 256, 0, st>>>(p.iq, ar, np, p.sc, np, p.tm); P("qsa score", st); p_select2<<<NC, 1024, 0, st>>>(p.sc, np, p.tm, nt, ar, TOPK / KPOOL, p.sel, TOPK / KPOOL); P("qsa select", st); }
+            p_attn<<<NC * nch * NKV, 256, 0, st>>>(p.q, p.qs, ar, p.sel, NC, 16, nch, w.part, w.pm); p_attn_fin<<<NC * NH, 256, 0, st>>>(w.part, w.pm, nch, p.qg, 1, NC, p.aO.q, p.aO.s, 0); P("attention", st); }
+        gemvn<NC>(p, l.out, p.aO, p.ysd, st); P("attn/ssm out", st); u = PUpd{p.ysd, nullptr, nullptr, nullptr, nullptr, p.inj}; ko = 1; mix(l.hf);
+        fgemv(l.router, p.mix, p.rl, st, NC, E); p_route<<<1, 32 * NC, 0, st>>>(p.rl, NC, p.ids, p.wE); P("router", st); const int nm = NC * NUSE;
+        // the GEMV needs a power of two: 3 sequences (24 experts) run as 16 + 8 (rows 16.. of activations / ids / output), not as 32 with 8 unused
+        auto egemv = [&](const QM& m, const Act& a, float* y, int pm) { if (NC != 3) { gemv(m, a, y, st, p.ids, nm, pm); return; } const size_t r = 16 >> (pm - 1), nsb = m.K / 32;
+            gemv(m, a, y, st, p.ids, 16, pm); gemv(m, Act{a.q + r * nsb * 4, a.s + r * nsb}, y + (size_t)16 * m.ks * m.N, st, p.ids + 16, 8, pm); };
+        egemv(l.gu, p.aM, p.yg, 4); P("experts gate+up", st); p_ffact<<<nm * 4, 128, 0, st>>>(p.yg, nm, p.aF.q, p.aF.s, 0); P("ffn act", st); egemv(l.dn, p.aF, p.yd, 1); P("experts down", st);
+        gemvn<NC>(p, l.sg, p.aM, p.ysg, st); if (l.smerge) p_ffact<<<NC * 4, 128, 0, st>>>(p.ysg, NC, p.aS.q, p.aS.s, 0); else { gemvn<NC>(p, l.su, p.aM, p.ysu, st); p_ffact2<<<NC * 4, 128, 0, st>>>(p.ysg, p.ysu, NC, p.aS.q, p.aS.s, 0); } gemvn<NC>(p, l.sd, p.aS, p.ysd, st); p_dot<<<1, 128, 0, st>>>(p.mix, l.gsh, NC, p.gsh); P("shared expert", st);
+        u = PUpd{p.yd, w.ident, p.wE, p.ysd, p.gsh, p.inj}; ko = 8; }
+    upd(nullptr, nullptr); CK(cudaMemcpyAsync(A.X, p.X, NC * HD * 4, cudaMemcpyDeviceToDevice, st)); for (int c = 0; c < NC; c++) k_update_norm<<<HC, 512, 0, st>>>(p.X + c * HD, Upd{}, m.hgamma, m.eps, p.X + c * HD, nullptr, nullptr);
     fgemv(m.hdown, p.X, p.lo, st, NC, HD); for (int c = 0; c < NC; c++) k_lo<<<1, LR, 0, st>>>(p.lo + c * LR, 1, LR, p.ba + c * LR, nullptr, nullptr); fgemv(m.hup, p.ba, p.gate, st, NC, LR); for (int c = 0; c < NC; c++) k_mix<<<8, 256, 0, st>>>(p.X + c * HD, p.gate + c * HD, p.mix + c * E, p.aM.q + c * (E / 32) * 4, p.aM.s + c * (E / 32)); P("head mix", st);
     gemvn<NC>(p, m.out, p.aM, w.logits, st); P("lm_head", st); for (int c = 0; c < NC; c++) k_argmax<<<256, 256, 0, st>>>(w.logits + (size_t)c * m.nvocab, m.nvocab, w.pv + c * 256, w.pi + c * 256); P("argmax", st); CK(cudaGetLastError()); }
 static std::vector<float> readf(const std::string& fn) { FILE* f = fopen(fn.c_str(), "rb"); if (!f) return {}; fseek(f, 0, SEEK_END); const long n = ftell(f) / 4; rewind(f); std::vector<float> v(n); if (fread(v.data(), 4, n, f) != (size_t)n) v.clear(); fclose(f); return v; }
