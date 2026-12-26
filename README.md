@@ -4,18 +4,19 @@ Run current large language models (LLMs) locally on NVIDIA Pascal cards. Cards s
 
 Tenseries is a standalone inference engine for Pascal GPUs, with its own CUDA kernels. It uses [llama.cpp](https://github.com/ggml-org/llama.cpp) as a library for tokenizing, sampling, chat templates and image encoding.
 
-Three models run with it:
+Four models run with it:
 
-- **Qwen4 35B-A3B**: reads text and images. Needs a 24 GB card and plenty of RAM.
-- **Muse Glimmer 1.5 30B**: reads text and images. The only one that also runs on smaller cards, from about 10.5 GB.
-- **Nemotron Cascade 3 30B-A3B** (new in 0.2.0): text only. Writes the fastest of the three. Needs a 24 GB card.
+- **Qwen4 35B-A3B**: reads text, images and video. Needs a 24 GB card and plenty of RAM.
+- **Muse Glimmer 1.5 30B**: reads text, images and video. The only one that also runs on smaller cards, from about 10.5 GB.
+- **Nemotron Cascade 3 30B-A3B**: text only. Writes the fastest of the four. Needs a 24 GB card.
+- **NemoChonk Nano 95B-A7B** (new): reads text and images. By far the biggest one, with 95 billion parameters. Only a part of it fits on a 24 GB card; the rest stays in RAM and is computed by the processor, so it is slower than the others.
 
 You get:
 
 - a server on your own computer that works with apps made for the OpenAI or Anthropic API
 - several requests at the same time, and long contexts
-- with Muse Glimmer, several agents with the same long system prompt: the shared part is read only once. On two cards this also works after one of them has gone on with a long conversation; on one card, one of the conversations must still be short (up to about 1,000 tokens after the shared part)
-- image input (Qwen4 and Muse Glimmer)
+- several agents with the same long system prompt: the shared part is read only once. With Muse Glimmer on one card, one of the conversations must still be short for that (up to about 1,000 tokens after the shared part)
+- image input (all models except Cascade 3) and video input (Qwen4 and Muse Glimmer)
 - a monitor page in the browser that shows the cards, the speed and every request
 
 It is an early version. Currently Linux only, but a Windows release is also planned if enough people ask for it.
@@ -24,7 +25,7 @@ It is an early version. Currently Linux only, but a Windows release is also plan
 
 | Cards | Models | State |
 | --- | --- | --- |
-| Quadro P6000 (24 GB) | Qwen4 35B-A3B, Muse Glimmer 1.5 30B, or Nemotron Cascade 3 30B-A3B (new, text only) | tested |
+| Quadro P6000 (24 GB) | Qwen4 35B-A3B, Muse Glimmer 1.5 30B, Nemotron Cascade 3 30B-A3B (text only), or NemoChonk Nano 95B-A7B (new) | tested |
 | Two 16 GB cards of the P100 kind: Tesla P100 16 GB, Quadro GP100 | Muse Glimmer 1.5 30B, split over both cards | tested with one GP100 and one P100 |
 | One Tesla P100 16 GB or Quadro GP100 | Muse Glimmer 1.5 30B | tested |
 | Tesla P100 12 GB | Muse Glimmer 1.5 30B | tested only on a 16 GB P100 limited to 12 GB |
@@ -44,7 +45,9 @@ With more cards you can run one model on each group at the same time. If one of 
 - the NVIDIA driver, version 525 to 580 (580 is the last series for Pascal cards)
 - enough memory (RAM), see the table below
 - for Tesla cards: real cooling. They have no fan of their own, and the airflow of a normal case is **not** enough. They need an air duct with fans that push air straight through the card. My own setup is a 3D-printed duct with two 40 mm Delta fans (6000 rpm)
-- free disk space: about 40 GB for Qwen4, about 17 GB for Muse Glimmer, about 19 GB for Cascade 3
+- free disk space: about 40 GB for Qwen4, about 17 GB for Muse Glimmer, about 19 GB for Cascade 3, about 30 GB for NemoChonk
+- only for NemoChonk: a processor with AVX2 (Intel since about 2013, AMD since about 2015)
+- only for video, and for images in the WebP format: the package `ffmpeg` (Ubuntu, Debian: `sudo apt install ffmpeg`)
 
 No need for CUDA, a compiler or Docker.
 
@@ -56,7 +59,8 @@ No need for CUDA, a compiler or Docker.
 | Muse Glimmer on a single P100, GP100 or 1080 Ti | 16 GB | 32 GB | context that does not fit on the card goes to RAM, up to 8 GB |
 | Cascade 3 | 16 GB, not tried | 32 GB | everything fits on the card; the RAM helps to load the 19 GB file faster |
 | Qwen4 | 16 GB, but slower | 32 GB | its 22 GB table should fit into free memory; what does not fit is read from the disk |
-| Both at the same time | 32 GB, but slower | 48 GB, or 64 GB if Muse runs on a single small card | the needs of both add up |
+| NemoChonk | 24 GB, calculated, not tried | 32 GB | about 10 GB of the model are in RAM; it does not start if too little memory is free |
+| Qwen4 and Muse Glimmer at the same time | 32 GB, but slower | 48 GB, or 64 GB if Muse runs on a single small card | the needs of both add up |
 
 Rule of thumb: a lot of VRAM and only Muse? 16 GB is fine. In all other cases, get at least 32 GB. The values are calculated from what the engines use on my computer with 54 GB; I have not tried smaller ones.
 
@@ -95,9 +99,15 @@ In apps that support the OpenAI API ("OpenAI compatible", "custom endpoint"), en
 | --- | --- |
 | Address (base URL) | `http://127.0.0.1:18100/v1` |
 | API key | the output of `tenseries key` |
-| Model | `qwen4-35b-a3b`, `muse-glimmer-1.5-30b` or `cascade-3-30b-a3b` |
+| Model | `qwen4-35b-a3b`, `muse-glimmer-1.5-30b`, `cascade-3-30b-a3b` or `nemochonk-nano-95b` |
 
 Apps for the Anthropic API use the address `http://127.0.0.1:18100` without `/v1`, and the same key.
+
+### Images and video
+
+Images work as in the OpenAI API: a part `{"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}}` in the message. Video works the same way with `video_url`, for example `{"type": "video_url", "video_url": {"url": "data:video/mp4;base64,..."}}`. MP4, MOV, WebM, MKV and AVI are accepted, up to 10 minutes. Only the pictures are used, not the sound. Long videos in high resolution need a lot of memory: Muse Glimmer takes about 86 seconds of Full HD, Qwen4 more, because it makes the pictures smaller first.
+
+### Other computers in the network
 
 To use it from another computer, run `tenseries setup` again and answer yes to the network question. Then use the address of the computer with the cards instead of `127.0.0.1`. The connection is not encrypted, so do this only in a network you trust, and do not open the port to the internet.
 
@@ -185,4 +195,4 @@ Tenseries is open source under the [Mozilla Public License 2.0](LICENSE) (MPL 2.
 
 This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0. If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0/. This notice applies to all files in this repository. The source code of the prebuilt release is at https://github.com/LeSnekAuChocolat/Tenseries.
 
-Parts by others and their licences are listed in [THIRD_PARTY.md](THIRD_PARTY.md). The models are not part of this project; each has its own licence (Qwen4 and Muse Glimmer: Apache-2.0, Cascade 3: OpenMDW-1.1).
+Parts by others and their licences are listed in [THIRD_PARTY.md](THIRD_PARTY.md). The models are not part of this project; each has its own licence (Qwen4 and Muse Glimmer: Apache-2.0, Cascade 3: OpenMDW-1.1, NemoChonk: Mistral 5 Ecosystem Open-Weight License). The NemoChonk licence is free for most people, but companies with more than 1 billion US dollars of revenue and services that host models for others need a separate licence from Mistral.

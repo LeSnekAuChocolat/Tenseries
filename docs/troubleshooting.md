@@ -28,7 +28,13 @@ Run `tenseries setup --have /folder/with/the/files`. They stay where they are. O
 The second part is the n-gram table, which has its own name (`...-ngram-Q8_0.gguf`). `tenseries setup` downloads both. Nothing is missing.
 
 **Cascade 3 does not accept images.**
-The model only reads text. Use Qwen4 or Muse Glimmer for images.
+The model only reads text. Use one of the other models for images.
+
+**Video or WebP images are refused.**
+Install the package `ffmpeg` (`sudo apt install ffmpeg`). If the message says that the length of the video is unknown, convert it to MP4 first: `ffmpeg -i video.webm video.mp4`. If it says that the video is too large, make it shorter or smaller, for example `ffmpeg -i video.mp4 -vf scale=-2:480 small.mp4`.
+
+**NemoChonk is not offered in the setup.**
+It needs a 24 GB card and a processor with AVX2. `grep -c avx2 /proc/cpuinfo` shows 0 if the processor does not have it.
 
 ## Helper cards for Cascade 3
 

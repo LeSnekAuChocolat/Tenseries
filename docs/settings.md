@@ -6,7 +6,7 @@ Most settings are on the monitor page under "Settings". Each one has a short exp
 
 | Setting | What it does |
 | --- | --- |
-| Context memory (tokens) | Memory for conversations, shared by all requests. Lower it when the card runs out of memory. For Qwen4, 100,000 tokens take about 1.1 GB, for Cascade 3 about 0.6 GB. |
+| Context memory (tokens) | Memory for conversations, shared by all requests. Lower it when the card runs out of memory. For Qwen4, 100,000 tokens take about 1.1 GB, for Cascade 3 about 0.6 GB, for NemoChonk about 1.0 GB. |
 | Max tokens per request | Stops one request from taking all of the context memory. |
 | RAM for context that does not fit (Qwen4: RAM for idle agents), in GB | How much of the computer's memory may hold context that does not fit on the card. Muse uses up to 8 GB of it if needed, Qwen4 none unless you change it. |
 | Decode share | What happens when one request sends a long prompt while others are writing. Higher: the others slow down less, the new prompt takes longer. |
