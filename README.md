@@ -152,15 +152,19 @@ After a start, Qwen4 first loads its n-gram table (22 GB) into free memory. That
 
 ### Even faster for agents and repeated text (Qwen4)
 
-The setting "Guess the next word" lets Qwen4 guess the next word and check the guess in the same step. The guesses come from the text so far and from a small trained helper (7 MB, included in the download, trained mostly on agent work with code). Wrong guesses are thrown away, so the answers do not get worse. A new installation has it switched on; after an update from an older version it is off until you switch it on in the settings on the monitor page. Tokens per second, one request:
+The setting "Guess the next words" lets Qwen4 guess up to three words ahead and check the guesses in the same step. The guesses come from the text so far and from a small trained helper (7 MB, included in the download, trained mostly on agent work with code). Wrong guesses are thrown away, so the answers do not get worse. A new installation has it switched on; after an update from version 0.2.0 or older it is off until you switch it on in the settings on the monitor page. Tokens per second, on a warm card:
 
 | Text | Off | On |
 | --- | --- | --- |
-| Copying a list | 90 | 125 |
-| Agent-style tasks with code (4 prompts) | 90 | 111 |
-| Normal chat (4 prompts) | 90 | 92 |
+| Copying a list, one request | 90 | 170 |
+| Agent-style tasks with code, one request (mean of 4) | 89 | 109 |
+| The same, 2 requests together | 95 | 103 |
+| The same, 3 requests together | 114 | 125 |
+| Normal chat, one request (mean of 4) | 91 | 91 |
 
-It works with up to three requests at the same time and needs about 130 MB of card memory.
+It works while up to three requests are writing. It needs about 200 MB of card memory; a third of that is taken from the context memory (about 6,000 tokens).
+
+In the text of version 0.3.0 we gave 111 instead of 90 for agent-style tasks. That was measured on a cooler card; on a warm one, 0.3.0 with its single guess reaches 105.
 
 ### Even faster, slightly less exact
 

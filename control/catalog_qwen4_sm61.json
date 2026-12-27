@@ -72,7 +72,7 @@
       "recommended": "1",
       "experimental": true,
       "description": "Guesses up to three next words from the text so far and with a small trained helper, and checks them together with the current word. Wrong guesses are thrown away. Works while 1 to 3 agents are writing; needs about 200 MB of video memory, a third of it is taken from the context memory (about 6,000 tokens).",
-      "effect": "Boosts decode by about 25% in agent work and by up to 80% when text is copied; almost no change in normal chat",
+      "effect": "Boosts decode by about 20% in agent work and by up to 90% when text is copied; almost no change in normal chat",
       "quality": "No loss"
     },
     {
