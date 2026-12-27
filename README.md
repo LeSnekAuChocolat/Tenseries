@@ -166,6 +166,19 @@ It works while up to three requests are writing. It needs about 200 MB of card m
 
 In the text of version 0.3.0 we gave 111 instead of 90 for agent-style tasks. That was measured on a cooler card; on a warm one, 0.3.0 with its single guess reaches 105.
 
+### Even faster for agents and repeated text (Muse Glimmer)
+
+Muse Glimmer has the same setting since version 0.4.0. It guesses only from the text so far, there is no trained helper for it yet, and it needs no extra card memory. A new installation has it switched on; after an update it is off until you switch it on in the settings on the monitor page. Tokens per second, off and on, on warm cards:
+
+| Text | GP100 + P100 | P6000 | One GP100 |
+| --- | --- | --- | --- |
+| Agent-style task with code, one request | 44 → 52 | 24 → 29 | 28 → 33 |
+| The same, 2 requests together | 62 → 69 | 37 → 40 | 40 → 44 |
+| The same, 3 requests together | 76 → 81 | 43 → 45 | 48 → 52 |
+| Copying a list, one request | 43 → 80 | 24 → 45 | 28 → 50 |
+
+These tasks suit guessing well. Calculated from recorded real sessions, the gain is smaller: 7 to 10% for agent work and about 1% for normal chat. When long conversations are partly in RAM, it is smaller still, and chat can then lose a fraction of a percent.
+
 ### Even faster, slightly less exact
 
 The numbers above are with the exact settings, which are the default. If you can live with a very small loss in accuracy, you can switch on more speed in the settings on the monitor page:

@@ -153,6 +153,7 @@ bool init(const char* path, int n_ctx, int pool_tokens) try {
 } catch (const std::exception& e) { fprintf(stderr, "init: %s\n", e.what()); return false; }
 TIER_KV_API(g_pg, g_h.n_layer, g_layers_ram)
 int n_vocab() { return g_h.V; }  int max_slots() { return MAXS; }  int n_ctx() { return g_nctx; }  int prefill_batch() { return PT; }  int n_embd() { return g_h.E; }
+const double* row_cost() { static const double c[4] = {1, 1.30, 1.59, 1.97}; return c; }   // 34.7 / 45.0 / 55.0 / 68.0 ms (GP100 alone, warm)
 int swa_window() { return g_h.n_swa; }  int swa_ring() { return std::min(g_h.n_swa + PT, g_nctx); }  bool has_checkpoints() { return !getenv("NO_CKPT"); }  int topk_count() { return TOPK; }
 static void cp(void* d, const void* s, size_t n) { CK(cudaMemcpyAsync(d, s, n, cudaMemcpyDefault, g_st)); }
 static void sync() { CK(cudaStreamSynchronize(g_st)); }

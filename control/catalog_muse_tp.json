@@ -34,6 +34,17 @@
   "perf": "30k prompt about 425 tok/s; writing about 46 tok/s for 1 request, 97 for 4",
   "options": [
     {
+      "env": "PE_DRAFT",
+      "label": "Guess the next words",
+      "type": "bool",
+      "default": "0",
+      "recommended": "1",
+      "experimental": true,
+      "description": "Guesses up to three next words from the text so far and checks them together with the current word. Wrong guesses are thrown away. Works while 1 to 3 agents are writing, from 256 tokens on; needs no extra video memory. Best for agent work and copying. When a long conversation is partly in RAM, the gain is smaller.",
+      "effect": "Boosts decode where text repeats. Measured on two cards: copying a list 42 to 80 tokens per second with 1 agent; recorded agent work +6 to 10% with 1 agent, normal chat +1%",
+      "quality": "No loss"
+    },
+    {
       "env": "PE_ATTN_FP16",
       "label": "fp16 attention",
       "type": "bool",

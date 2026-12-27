@@ -12,6 +12,7 @@
 // Auth: env PE_API_KEY (Bearer or x-api-key), as llama-server's --api-key; /health and /models stay public.
 // usage: pe-server MODEL [PORT=18094] [CTX=32768] [MMPROJ]
 #include "video.h"
+#include "guess.h"
 #include "lookup.h"
 #include "readstat.h"
 #include "engine_api.h"
@@ -123,8 +124,13 @@ static PointMem& point_mem() { static PointMem* m = new PointMem; return *m; }  
 struct Point { int pos = 0, lo = 0; void* d = nullptr; int64_t used = 0; ~Point() { if (d) point_mem().put(d); } };
 static ReadStat g_read;
 static const bool g_lookstat = getenv("PE_LOOKUP_STAT") && atoi(getenv("PE_LOOKUP_STAT"));   // count what lookup drafts would bring (lookup.h)
+static const bool g_drafts = getenv("PE_DRAFT") && atoi(getenv("PE_DRAFT"));   // guessed tokens (guess.h)
+static int64_t g_guess_us = 0;   // time spent on finding guesses, counted as writing time
+template <class F> static void guessing(F f) { if (!g_drafts) return; const int64_t t = ggml_time_us(); f(); g_guess_us += ggml_time_us() - t; }
+enum { GUESS_FROM = 256 };   // below this position the engines use the attention kernel that cannot take two rows of one conversation in a step
 struct Slot {
     std::shared_ptr<LookupStat> look;
+    Guess guess;
     std::vector<std::shared_ptr<Point>> pts;   // positions <= cache.size()
     std::vector<int> marks;       // positions of this prompt where a restore point is taken
     std::shared_ptr<Request> r;
@@ -155,6 +161,7 @@ static void finish(Slot& s, bool limit) {
     if (s.look && s.look->tokens) { auto& l = *s.look; std::string o; for (int c = 0; c < 6; c++) o += " " + std::to_string(l.right[c]) + "/" + std::to_string(l.n[c]);
         fprintf(stderr, "lookup: %ld tokens; right/seen by match length none, 3, 4-5, 6-8, 9-19, 20+:%s; steps with 1, 2, 3, 4 columns: %ld %ld %ld %ld\n", l.tokens, o.c_str(), l.steps[1], l.steps[2], l.steps[3], l.steps[4]); }
     s.look.reset();
+    if (g_drafts && s.gen) fprintf(stderr, "guesses: %ld tokens, %ld guesses checked, %ld right\n", s.guess.tokens, s.guess.used, s.guess.right);
     std::lock_guard<std::mutex> lk(g_slots_mu);
     s.r.reset(); s.gen = false; s.last_use = ggml_time_us();
 }
@@ -317,6 +324,7 @@ static void scheduler() {
                 s.ring_lo = u.how == 1 ? slots[src].ck_lo : std::max((int)slots[src].cache.size() - pe::swa_ring(), slots[src].ring_lo);
                 fprintf(stderr, "slot %d: copied %d cached tokens from slot %d%s\n", best, breuse, src, u.how == 1 ? " (SWA checkpoint)" : u.how == 2 ? " (restore point)" : "");
             } else if (u.how == 1) { pe::checkpoint(best, false); s.ring_lo = s.ck_lo; }
+            else if (u.how == 0) s.ring_lo = std::max(s.ring_lo, (int)s.cache.size() - pe::swa_ring());   // the longer old text has overwritten what lies below; a shorter cache no longer shows that
             if (u.how == 2) { pe::snap_copy(best, breuse, u.pt->d, false); s.ring_lo = u.pt->lo; u.pt->used = ggml_time_us(); }
             drop_points(s, breuse);
             s.marks = point_marks(r->prompt, breuse, part > breuse + 1024 ? part : 0);
@@ -393,6 +401,7 @@ static void scheduler() {
                 s.last = sample_gs(s.gs, cv.data(), ct.data(), NK, c);
                 common_sampler_accept(s.gs, s.last, true);
                 push_tok(s, s.last);
+                guessing([&] { s.guess.start(P, n); s.guess.seen(s.last); });
             }
             break;
         }
@@ -412,17 +421,33 @@ static void scheduler() {
         const int nc = (int)cols.size();
         if (pe::kv_balance) pe::kv_balance();
         const int64_t td0 = ggml_time_us();
-        pe::decode_topk(nc, cols.data(), toks.data(), pos.data(), cv.data(), ct.data());
-        const int64_t td1 = ggml_time_us();
-        live::decode(nc, td1 - td0);
+        int nd = 0, dt[3], own[3];                                    // guesses worth checking: row nc + k holds guess k of agent own[k]
+        if (g_drafts && nc < S && *std::max_element(pos.begin(), pos.end()) >= GUESS_FROM) {
+            const Guess* gs[4]; int room[4]; const int last = guess_border(*std::max_element(pos.begin(), pos.end()));
+            for (int i = 0; i < nc; i++) { Slot& s = slots[cols[i]]; gs[i] = &s.guess; const int np = s.r->params.n_predict; room[i] = std::min(np >= 0 ? np - (int)s.r->toks.size() - 1 : 3, NCTX - 3 - pos[i]); room[i] = std::min(room[i], last - pos[i]); }
+            nd = plan_guesses(nc, std::min(S, 4), gs, room, [&](int i, int k) { return pe::kv_ensure(cols[i], pos[i] + 1 + k); }, dt, own);
+            int at[4] = {}; for (int k = 0; k < nd; k++) { const int i = own[k]; cols.push_back(cols[i]); toks.push_back(dt[k]); pos.push_back(pos[i] + ++at[i]); }
+            for (int i = 0; i < nc; i++) { Slot& s = slots[cols[i]]; s.ring_lo = std::max(s.ring_lo, pos[i] + 1 + at[i] - pe::swa_ring()); }   // a wrong guess, too, has taken the place of an old position in the sliding-window rings
+        }
+        pe::decode_topk(nc + nd, cols.data(), toks.data(), pos.data(), cv.data(), ct.data());
+        const int64_t td1 = ggml_time_us(); int nright = 0;
         if (credit_ms > 0) credit_ms -= (td1 - td0) / 1000.0;
-        for (int i = 0; i < nc; i++) {
-            Slot& s = slots[cols[i]];
+        auto take = [&](Slot& s, int row) {                           // s.last is in the cache now; choose the token after it
             { std::lock_guard<std::mutex> lk(g_slots_mu); s.cache.push_back(s.last); }
-            s.last = sample_gs(s.gs, cv.data() + (size_t)i * NK, ct.data() + (size_t)i * NK, NK, i);
+            s.last = sample_gs(s.gs, cv.data() + (size_t)row * NK, ct.data() + (size_t)row * NK, NK, row);
             common_sampler_accept(s.gs, s.last, true);
             push_tok(s, s.last);
+        };
+        for (int i = 0; i < nc; i++) {
+            Slot& s = slots[cols[i]]; take(s, i); bool run = true;
+            for (int k = 0; k < nd && run; k++) if (own[k] == i) {
+                s.guess.used++; run = s.last == dt[k] && !llama_vocab_is_eog(g_vocab, s.last);
+                guessing([&] { s.guess.seen(s.last); });
+                if (run) { s.guess.right++; nright++; take(s, nc + k); }
+            }
+            if (run) guessing([&] { s.guess.seen(s.last); });
         }
+        live::decode(nc + nright, td1 - td0 + g_guess_us); g_guess_us = 0;
         {   // env PE_STEP_STATS: where a decode step's wall time goes (GPU call / sampling / rest of the loop)
             static const bool on = getenv("PE_STEP_STATS") != nullptr; static double a = 0, b = 0, c = 0; static int n = 0; static int64_t prev = 0;
             if (on) { const int64_t now = ggml_time_us(); a += (td1 - td0) / 1e3; b += (now - td1) / 1e3; if (prev) c += (td0 - prev) / 1e3; prev = now;

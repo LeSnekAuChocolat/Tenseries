@@ -101,6 +101,17 @@
           "change": "Higher: agents that are writing slow down less, new prompts take longer. Lower: the other way round. Example: 0.2 gives writing agents about 20% of the time, so a prompt runs at about 80% of full speed."
         },
         {
+          "env": "PE_DRAFT",
+          "label": "Guess the next words",
+          "type": "bool",
+          "default": "0",
+          "recommended": "1",
+          "experimental": true,
+          "description": "Guesses up to three next words from the text so far and checks them together with the current word. Wrong guesses are thrown away. Works while 1 to 3 agents are writing, from 256 tokens on; needs no extra video memory. Best for agent work and copying. When a long conversation is partly in RAM, the gain is smaller.",
+          "effect": "Boosts decode where text repeats, for example when code or a list is copied; almost no change in normal chat",
+          "quality": "No loss"
+        },
+        {
           "env": "PE_SLOT_CTX",
           "label": "Max tokens per agent",
           "type": "number",

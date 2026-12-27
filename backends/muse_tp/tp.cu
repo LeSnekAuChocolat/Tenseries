@@ -628,6 +628,7 @@ static void set_map(int nc, const int* slots) {
     }
 }
 int swa_window() { return g_h.n_swa; }
+const double* row_cost() { static const double c[4] = {1, 1.26, 1.53, 1.85}; return c; }   // 22.9 / 28.9 / 35.0 / 42.4 ms (GP100 + P100, warm)
 int swa_ring() { return ::swa_ring(g_h.n_swa, g_nctx); }
 bool has_checkpoints() { return g_S[0].L.size() && (g_S[0].L[0].ck_k[0] || !g_S[0].L[0].swa) && !getenv("NO_CKPT"); }
 // copy the SWA rings of `slot` to its checkpoint (save) or back (restore); global-layer KV needs no copy (never overwritten)

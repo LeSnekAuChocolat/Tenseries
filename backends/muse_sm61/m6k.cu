@@ -340,6 +340,7 @@ int n_ctx() { return g_nctx; }
 int prefill_batch() { return PT; }
 int n_embd() { return g_h.E; }
 int swa_window() { return g_h.n_swa; }
+const double* row_cost() { static const double c[4] = {1, 1.15, 1.49, 1.88}; return c; }   // 41.0 / 47.2 / 60.7 / 76.5 ms (P6000, warm)
 int swa_ring() { return ::swa_ring(g_h.n_swa, g_nctx); }
 bool has_checkpoints() { return !getenv("NO_CKPT"); }
 void checkpoint(int slot, bool save) {

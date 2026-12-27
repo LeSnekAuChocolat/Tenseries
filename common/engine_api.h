@@ -47,4 +47,5 @@ __attribute__((weak)) void kv_use(int slot, int rank);              // 0 idle, 1
 __attribute__((weak)) void kv_balance();                            // bring pages of active slots back to the card if there is room; call before a batch or step
 __attribute__((weak)) void residency(Residency* r);                 // any thread
 __attribute__((weak)) void kv_slot_pages(int slot, int* vram, int* ram);   // any thread
+__attribute__((weak)) const double* row_cost();                       // time of a decode step with 1 to 4 rows, one row = 1, measured (guess.h)
 } // namespace pe
