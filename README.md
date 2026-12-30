@@ -20,7 +20,7 @@ What runs on which cards, and how fast (tokens per second, measured without gues
 | **Cascade 3** | reads 1760, writes 110, 4 together 252 | - | - | - |
 | **NemoChonk** | reads 690, writes 40, 4 together 64 to 74 | - | - | - |
 
-"-" means: does not run there yet. The P40 and a real 1080 Ti are not tested; the last column is a P6000 limited to 10.5 GB. More numbers are under [Measured speeds](#measured-speeds).
+"-" means: not built yet. The goal is that every model runs on every combination of these cards. The P40 and a real 1080 Ti are not tested; the last column is a P6000 limited to 10.5 GB. More numbers are under [Measured speeds](#measured-speeds).
 
 You get:
 
@@ -227,14 +227,14 @@ The differences are small enough to be chance, so this does not mean that Tenser
 
 Tokens per second, higher is better. Same cards, same model files, same prompts.
 
-**About precision:** on the P6000, llama.cpp rounds the activations to 8 bits. Tenseries uses the more exact 16 bits by default, which is more work for the card. For reading you can switch it to 8 bits too, so the tables show reading at the same precision first. For writing, Tenseries always uses 16 bits.
+**About precision:** llama.cpp rounds the activations to 8 bits on the P6000. Tenseries works with 16 bits by default. That is more exact, but also more work for the card. You can set reading to llama.cpp's precision; both are shown below. When writing, Tenseries always uses the higher precision.
 
 **Qwen4 on the P6000, llama.cpp with its default settings:**
 
-| Test | llama.cpp (8 bits) | Tenseries | How much faster |
+| Test | llama.cpp | Tenseries | How much faster |
 | --- | --- | --- | --- |
-| reading 31,000 tokens, both with 8 bits | 660 | **1961** | 3.0x |
-| the same, Tenseries with 16 bits (default) | 660 | **1584** | 2.4x |
+| reading 31,000 tokens, Tenseries set to llama.cpp's default precision (8 bits) | 660 | **1961** | 3.0x |
+| reading 31,000 tokens, Tenseries at its own default: 16 bits, higher precision than llama.cpp | 660 | **1584** | 2.4x |
 | writing text, 1 request | 51 | **102** (94 without guessing) | 2.0x (1.9x) |
 | writing text, 4 requests together | 109 | **196** (197) | 1.8x (1.8x) |
 | agent work with code, 1 request | 49 | **115** (89) | 2.3x (1.8x) |
@@ -242,10 +242,10 @@ Tokens per second, higher is better. Same cards, same model files, same prompts.
 
 **Qwen4 on the P6000, llama.cpp with the fastest settings we found, Tenseries without guessing:**
 
-| Test | llama.cpp (8 bits) | Tenseries | How much faster |
+| Test | llama.cpp | Tenseries | How much faster |
 | --- | --- | --- | --- |
-| reading 31,000 tokens, both with 8 bits | 773 | **1961** | 2.5x |
-| the same, Tenseries with 16 bits (default) | 773 | **1594** | 2.1x |
+| reading 31,000 tokens, Tenseries set to llama.cpp's default precision (8 bits) | 773 | **1961** | 2.5x |
+| reading 31,000 tokens, Tenseries at its own default: 16 bits, higher precision than llama.cpp | 773 | **1594** | 2.1x |
 | writing after that prompt | 40 | **86** | 2.1x |
 | writing, 1 request | 51 | **90** | 1.8x |
 | writing, 4 requests together | 108 | **184** | 1.7x |
@@ -254,10 +254,10 @@ Tokens per second, higher is better. Same cards, same model files, same prompts.
 
 | Cards and model | Test | llama.cpp | llama.cpp with P100 patches | Tenseries |
 | --- | --- | --- | --- | --- |
-| P6000, Cascade 3 | reading 8,192 tokens, Tenseries with 16 bits | 1594 | | **1838** |
+| P6000, Cascade 3 | reading 8,192 tokens, Tenseries at its own default: 16 bits, higher precision than llama.cpp | 1594 | | **1838** |
 | | writing, 1 request | 83 | | **110** |
-| P6000, Muse Glimmer | reading 5,200 tokens, both with 8 bits | 267 | | **300** |
-| | the same, Tenseries with 16 bits (default) | **267** | | 220 |
+| P6000, Muse Glimmer | reading 5,200 tokens, Tenseries set to llama.cpp's default precision (8 bits) | 267 | | **300** |
+| | reading 5,200 tokens, Tenseries at its own default: 16 bits, higher precision than llama.cpp | **267** | | 220 |
 | | writing, 1 request | 15.4 | | **26** |
 | | writing, 4 requests together | 36 | | **52** |
 | GP100 + P100, Muse Glimmer | reading 5,200 tokens | 335 | 334 | **477** |
