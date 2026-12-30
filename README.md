@@ -130,6 +130,8 @@ To use it from another computer, run `tenseries setup` again and answer yes to t
 
 Our own measurements, in tokens per second. "Reading" is the processing of your prompt, "writing" is the answer. They depend on the length of the context and on the temperature of the card.
 
+My cards run with a lower power limit than they come with, so these numbers are not their full potential: 175 W for the GP100 (normally 235 W) and the P100 (normally 250 W), 225 W for the P6000 (normally 250 W). This applies to all measurements here, also to those of llama.cpp.
+
 | Cards and model | Reading | Writing, 1 request | Writing, 3 requests together | Writing, 4 requests together |
 | --- | --- | --- | --- | --- |
 | P6000, Qwen4 35B-A3B | about 1600 (30,000-token prompt) | about 94 with a short prompt, about 86 after 30,000 tokens | about 152 | about 177 |
