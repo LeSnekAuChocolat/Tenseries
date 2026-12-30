@@ -216,35 +216,37 @@ The differences are small enough to be chance, so this does not mean that Tenser
 
 Tokens per second, higher is better. Same cards, same model files, same prompts.
 
-**Qwen4 on the P6000, both as they come, without tuning:**
+**About precision:** on the P6000, llama.cpp rounds the activations to 8 bits. Tenseries uses the more exact 16 bits by default, which is more work for the card. For reading you can switch it to 8 bits too, so the tables show reading at the same precision first. For writing, Tenseries always uses 16 bits.
 
-| Test | llama.cpp | Tenseries | Tenseries without guessing |
+**Qwen4 on the P6000, llama.cpp with its default settings:**
+
+| Test | llama.cpp (8 bits) | Tenseries | How much faster |
 | --- | --- | --- | --- |
-| reading 31,000 tokens | 660 | **1584** | 1591 |
-| writing text, 1 request | 51 | **102** | 94 |
-| writing text, 4 requests together | 109 | **196** | 197 |
-| agent work with code, 1 request | 49 | **115** | 89 |
-| agent work with code, 4 requests together | 85 | **197** | 188 |
+| reading 31,000 tokens, both with 8 bits | 660 | **1961** | 3.0x |
+| the same, Tenseries with 16 bits (default) | 660 | **1584** | 2.4x |
+| writing text, 1 request | 51 | **102** (94 without guessing) | 2.0x (1.9x) |
+| writing text, 4 requests together | 109 | **196** (197) | 1.8x (1.8x) |
+| agent work with code, 1 request | 49 | **115** (89) | 2.3x (1.8x) |
+| agent work with code, 4 requests together | 85 | **197** (188) | 2.3x (2.2x) |
 
 **Qwen4 on the P6000, llama.cpp with the fastest settings we found, Tenseries without guessing:**
 
-| Test | llama.cpp | Tenseries | Tenseries with 8-bit activations |
+| Test | llama.cpp (8 bits) | Tenseries | How much faster |
 | --- | --- | --- | --- |
-| reading 31,000 tokens | 773 | **1594** | **1961** |
-| writing after that prompt | 40 | **86** | **86** |
-| writing, 1 request | 51 | **90** | **90** |
-| writing, 4 requests together | 108 | **184** | **185** |
-
-llama.cpp rounds the activations to 8 bits when it reads a prompt; Tenseries uses the more exact 16 bits unless you change it. So the last column is the comparison at the same precision.
+| reading 31,000 tokens, both with 8 bits | 773 | **1961** | 2.5x |
+| the same, Tenseries with 16 bits (default) | 773 | **1594** | 2.1x |
+| writing after that prompt | 40 | **86** | 2.1x |
+| writing, 1 request | 51 | **90** | 1.8x |
+| writing, 4 requests together | 108 | **184** | 1.7x |
 
 **The other models, Tenseries without guessing:**
 
 | Cards and model | Test | llama.cpp | llama.cpp with P100 patches | Tenseries |
 | --- | --- | --- | --- | --- |
-| P6000, Cascade 3 | reading 8,192 tokens | 1594 | | **1838** |
+| P6000, Cascade 3 | reading 8,192 tokens, Tenseries with 16 bits | 1594 | | **1838** |
 | | writing, 1 request | 83 | | **110** |
-| P6000, Muse Glimmer | reading 5,200 tokens, 16 bits (default) | **267** | | 220 |
-| | the same with 8-bit activations | 267 | | **300** |
+| P6000, Muse Glimmer | reading 5,200 tokens, both with 8 bits | 267 | | **300** |
+| | the same, Tenseries with 16 bits (default) | **267** | | 220 |
 | | writing, 1 request | 15.4 | | **26** |
 | | writing, 4 requests together | 36 | | **52** |
 | GP100 + P100, Muse Glimmer | reading 5,200 tokens | 335 | 334 | **477** |
@@ -254,7 +256,7 @@ llama.cpp rounds the activations to 8 bits when it reads a prompt; Tenseries use
 | | writing, 1 request | 12.7 | 17.7 | **31** |
 | | writing, 4 requests together | 29 | 32 | **57** |
 
-How it was measured (December 2026): Qwen4, and reading with Muse Glimmer on the P6000, with llama.cpp b13793 and Tenseries 0.5.0 on warm cards. "As they come" means: llama-server got only the model and its word table, Tenseries is a new installation. The fastest settings for llama.cpp with Qwen4 were all layers on the card, flash attention, batches of 8,192 and 4,096 tokens, 4 threads and a context of 65,536 tokens shared by 4 requests. The agent answers were short, so those numbers are rougher. The other numbers are older, from llama.cpp b13604 and Tenseries 0.2.0; for Cascade 3, the llama.cpp numbers come from `llama-bench`. With 4 requests, our settings may have slowed llama.cpp down a little for Muse Glimmer there; we will measure this again. The [patches](https://github.com/shinbunbun/llama-cpp-p100-patches) by shinbunbun are made for the P100, so we only show them there; the numbers come from our own port to b13604, not from the author's current version for llama.cpp v1.2.0. For Qwen4, the n-gram table was in memory for both programs, for llama.cpp about 90% or more of it at the end. llama.cpp also runs on many other cards and with many other models; Tenseries does not.
+How it was measured (December 2026): Qwen4, and reading with Muse Glimmer on the P6000, with llama.cpp b13793 and Tenseries 0.5.0 on warm cards. "Default settings" means: llama-server got only the model and its word table, Tenseries is a new installation (for the 8-bit row with that one option switched on and guessing off). The fastest settings for llama.cpp with Qwen4 were all layers on the card, flash attention, batches of 8,192 and 4,096 tokens, 4 threads and a context of 65,536 tokens shared by 4 requests. The agent answers were short, so those numbers are rougher. The other numbers are older, from llama.cpp b13604 and Tenseries 0.2.0; for Cascade 3, the llama.cpp numbers come from `llama-bench`. With 4 requests, our settings may have slowed llama.cpp down a little for Muse Glimmer there; we will measure this again. The [patches](https://github.com/shinbunbun/llama-cpp-p100-patches) by shinbunbun are made for the P100, so we only show them there; the numbers come from our own port to b13604, not from the author's current version for llama.cpp v1.2.0. For Qwen4, the n-gram table was in memory for both programs, for llama.cpp about 90% or more of it at the end. llama.cpp also runs on many other cards and with many other models; Tenseries does not.
 
 ## More
 
