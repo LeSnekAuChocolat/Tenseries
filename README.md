@@ -6,10 +6,21 @@ Tenseries is a standalone inference engine for Pascal GPUs, with its own CUDA ke
 
 Four models run with it:
 
-- **Qwen4 35B-A3B**: reads text, images and video. The all-rounder for the Quadro P6000 and Tesla P40.
-- **Nemotron Cascade 3 30B-A3B**: text only, and the fastest writer of the four. Also for the P6000 and P40.
-- **NemoChonk Nano 95B-A7B**: reads text and images. By far the biggest one, with 95 billion parameters. The P6000 or P40 shares the work with your processor, so it is slower than the others.
-- **Muse Glimmer 1.5 30B**: reads text, images and video. Runs on every supported card and feels most at home on the Tesla P100 and Quadro GP100: one is enough, two read about twice as fast and write 50 to 70% faster. Also the model for the GTX 1080 Ti.
+- **Qwen4 35B-A3B**: the all-rounder. Reads text, images and video.
+- **Muse Glimmer 1.5 30B**: runs on every supported card. Reads text, images and video.
+- **Nemotron Cascade 3 30B-A3B**: writes the fastest. Text only.
+- **NemoChonk Nano 95B-A7B**: by far the biggest, with 95 billion parameters. Reads text and images. The card shares the work with your processor.
+
+What runs on which cards, and how fast (tokens per second, measured without guessing):
+
+| | P6000 (P40 should be similar) | P100 + GP100 | One P100 | GTX 1080 Ti size |
+| --- | --- | --- | --- | --- |
+| **Qwen4** | reads 1590, writes 94, 4 together 197 | - | - | - |
+| **Muse Glimmer** | reads 220, writes 26, 4 together 52 | **reads 445, writes 46, 4 together 97** | reads 240, writes 31, 4 together 57 | reads 220, writes 26, 3 together 27 |
+| **Cascade 3** | reads 1760, writes 110, 4 together 252 | - | - | - |
+| **NemoChonk** | reads 690, writes 40, 4 together 64 to 74 | - | - | - |
+
+"-" means: does not run there yet. The P40 and a real 1080 Ti are not tested; the last column is a P6000 limited to 10.5 GB. More numbers are under [Measured speeds](#measured-speeds).
 
 You get:
 
