@@ -10,6 +10,7 @@
 #include "engine_api.h"
 #include "../../common/cpu.h"
 #include "../../common/live.h"
+#include "../../common/chat_tokens.h"
 #include "server-common.h"
 #include "server-task.h"
 #include "server-chat.h"
@@ -395,7 +396,7 @@ static void scheduler() {
                 if (s.gs) { if (!next_gs(s, cv.data(), ct.data(), NK, 0)) break; }
                 else s.last = sample_cand(std::vector<float>(cv.begin(), cv.begin() + NK), ct.data(), NK, s.r->params.sampling, {}, s.rng);
                 push_tok(s, s.last);
-                if (g_drafts) { s.guess.start(); for (int k = 0; k < n; k++) s.guess.L.push(P[k]); s.guess.seen(s.last); s.guess.n = 0; s.guess.next(0, s.last); }
+                if (g_drafts) { s.guess.start(); for (int k = 0; k < n; k++) s.guess.L.push(P[k]); s.guess.seen(s.last); s.guess.n = 0; { int nc = 0; for (auto& x : slots) nc += x.r && x.gen; s.guess.next(0, s.last, std::max(1, nc)); } }
             }
             break;
         }
@@ -417,7 +418,7 @@ static void scheduler() {
             nd = plan_guesses(nc, gs, room, [&](int i, int k) { return pe::kv_ensure(cols[i], pos[i] + 1 + k); }, par, dt, own); }
         pe::kv_balance(); const int64_t t0 = ggml_time_us();
         if (g_drafts) pe::decode_drafts(nc, cols.data(), toks.data(), pos.data(), nd, par, dt, cv.data(), ct.data()); else pe::decode_topk(nc, cols.data(), toks.data(), pos.data(), cv.data(), ct.data());
-        const int64_t t1 = ggml_time_us(); dec_budget -= (t1 - t0) * 1e-6; int nright = 0;
+        const int64_t t1 = ggml_time_us(); dec_budget -= (t1 - t0) * 1e-6; int nright = 0; if (g_drafts) g_cost.add(nc + nd, (t1 - t0) / 1e3);
         auto take = [&](Slot& s, int row) {   // s.last is in the cache now; choose the token after it. false: the request has ended
             { std::lock_guard<std::mutex> lk(g_slots_mu); s.cache.push_back(s.last); }
             if (s.gs) { if (!next_gs(s, cv.data() + (size_t)row * NK, ct.data() + (size_t)row * NK, NK, row)) return false; push_tok(s, s.last); return true; }
@@ -431,7 +432,7 @@ static void scheduler() {
             Slot& s = slots[cols[i]]; int row = i; bool on = take(s, i), run = on; if (g_drafts && on) s.guess.seen(s.last);
             for (int k = 0; k < nd; k++) if (own[k] == i) { const bool ok = run && s.last == dt[k] && !llama_vocab_is_eog(g_vocab, s.last); pe::draft_settle(k, cols[i], ok); if (run) { s.guess.used++; s.guess.right += ok; } run = ok;
                 if (ok) { nright++; s.guess.look(); row = nc + k; run = on = take(s, row); if (on) s.guess.seen(s.last); } }
-            if (g_drafts && on) s.guess.next(row, s.last);
+            if (g_drafts && on) s.guess.next(row, s.last, nc);
         }
         live::decode(nc + nright, t1 - t0 + g_guess_us); g_guess_us = 0;
     }
@@ -651,7 +652,8 @@ int main(int argc, char** argv) { cpu::rest();
     if (!pe::init(argv[1], ctx, getenv("PE_SLOT_CTX") ? atoi(getenv("PE_SLOT_CTX")) : 0, nslots)) { fprintf(stderr, "engine init failed\n"); return 1; }
     if (const char* v = getenv("PE_DRAFT"); v && atoi(v)) {   // the head: PE_DRAFT_DIR, else ~/.local/state/tenseries/heads/<model> if that exists, else guesses from the text only
         std::string d = getenv("PE_DRAFT_DIR") ? getenv("PE_DRAFT_DIR") : ""; if (d.empty() && getenv("HOME")) { d = std::string(getenv("HOME")) + "/.local/state/tenseries/heads/qwen4-35b-a3b"; if (access((d + "/head.safetensors").c_str(), R_OK)) d.clear(); }
-        g_drafts = pe::draft_init(d.c_str(), 0); if (!g_drafts && !d.empty()) g_drafts = pe::draft_init("", 0); if (getenv("PE_DRAFT_MIN")) g_draft_min = atof(getenv("PE_DRAFT_MIN")); }
+        g_drafts = pe::draft_init(d.c_str(), 0); if (!g_drafts && !d.empty()) g_drafts = pe::draft_init("", 0); if (getenv("PE_DRAFT_MIN")) g_draft_min = atof(getenv("PE_DRAFT_MIN"));
+        if (g_drafts && pe::draft_head()) { const std::string mf = d + "/margins.txt"; fprintf(stderr, "draft head: %s\n", g_hrate.read(mf) ? "rates from margins.txt" : access(mf.c_str(), F_OK) ? "no margins.txt, start rates" : "margins.txt not usable (wanted: 5 rising margins, 6 rates), start rates"); if (g_context.read(d + "/context.txt")) fprintf(stderr, "draft head: up to %d more candidates from the last %d tokens\n", g_context.most, g_context.window); } }
     static const std::string marker = get_media_marker();
     if (argc > 5 && argv[5][0]) {   // vision encoder, on the engine's card
         mtmd_context_params p = mtmd_context_params_default();
@@ -730,7 +732,7 @@ int main(int argc, char** argv) { cpu::rest();
             if (!files.empty() && !g_mctx) throw std::invalid_argument("image input needs the server started with an mmproj");
             r = std::make_shared<Request>();
             video::Load media(g_mctx, [&req] { return req.is_connection_closed(); });
-            r->prompt = media.run([&] { return tokenize_chat_prompt(g_vocab, g_mctx, session, files, false, media.opt()); }); r->np = (int)r->prompt.size(); r->media = media.hold();
+            r->prompt = media.run([&] { return tokenize_chat_prompt(g_vocab, g_mctx, session, files, chat_tokens::whole(g_vocab, session.prompt()), media.opt()); }); r->np = (int)r->prompt.size(); r->media = media.hold();
             r->params = server_schema::eval_llama_cmpl_schema(g_vocab, g_params, g_bias_eog, data);
             if (session.has_template()) {
                 session.apply_sampling(r->params.sampling);
@@ -751,7 +753,7 @@ int main(int argc, char** argv) { cpu::rest();
             std::vector<raw_buffer> files; common_chat_session session;
             json data = oaicompat_chat_params_parse(g_vocab, body, C.chat, files, session, true);
             video::Load media(g_mctx, [&req] { return req.is_connection_closed(); });
-            auto toks = media.run([&] { return tokenize_chat_prompt(g_vocab, g_mctx, session, files, false, media.opt(), true); });
+            auto toks = media.run([&] { return tokenize_chat_prompt(g_vocab, g_mctx, session, files, chat_tokens::whole(g_vocab, session.prompt()), media.opt(), true); });
             send_json(res, json{ {"input_tokens", (int)toks.size()} });
         } catch (const std::exception& e) { send_error(res, e.what(), ERROR_TYPE_INVALID_REQUEST); }
     });

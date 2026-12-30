@@ -17,7 +17,10 @@
 #include "../../common/ops.cuh"
 #include "../../common/prefill.cuh"
 #include "../../common/engine_api.h"
+#define MH_LAYOUT 1
+#include "../../common/mhead.cuh"
 #include "../../common/tiermem.hpp"
+#include "../../common/kvstage.hpp"
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <algorithm>
@@ -112,7 +115,7 @@ struct Layer {
 struct Hp { int n_layer, E, F, H, HK, hd, V, n_swa; float eps, base, lscale, cap; std::vector<double> pat; };
 static Hp g_h;
 static std::vector<Layer> g_L;
-static void* g_emb = nullptr; static float* g_out_norm = nullptr; static QB g_out;
+static void* g_emb = nullptr; static const void* g_emb_h = nullptr; static float* g_out_norm = nullptr; static QB g_out;
 static cudaStream_t g_st;
 static int g_nctx = 0;
 // decode work (MAXS columns)
@@ -126,7 +129,7 @@ static void* g_ascr = nullptr; static size_t g_ascr_bytes = 0;   // prefill atte
 static int g_items_T = -1;
 static int swa_ring(int n_swa, int n_ctx) { return std::min(n_swa + PT, n_ctx); }
 // paged KV pool (global layers), as in the mode-A engine: contiguous virtual range per slot, 2 MB pages mapped on demand
-static kvp::Pager g_pg; static int g_layers_ram = 0;
+static kvp::Pager g_pg; static kvp::Stage g_stage; static int g_layers_ram = 0;
 
 static float* up_f32(const gguf::Tensor& t) { size_t n = 1; for (int i = 0; i < t.ndim; i++) n *= t.ne[i]; float* p = (float*)g_wmem.get(n * 4); CK(cudaMemcpy(p, t.data, n * 4, cudaMemcpyHostToDevice)); return p; }
 static float* fbuf(size_t n) { float* p; CK(cudaMalloc(&p, n * 4)); return p; }
@@ -191,7 +194,8 @@ static bool load(const gguf::File& f, int n_ctx, int pool_tokens, int nth) {
     }
     std::vector<kvp::Pager::Arr> arr;
     for (auto& l : g_L) if (!l.swa) for (int kv = 0; kv < 2; kv++) { kvp::Pager::Arr a{dev, {}}; for (int c = 0; c < MAXS; c++) { CUdeviceptr p; DK(cuMemAddressReserve(&p, kvp::Pager::vbytes(n_ctx, row, gran), gran, 0, 0)); a.va.push_back(p); (kv ? l.vc : l.kc)[c] = (__half*)p; } arr.push_back(a); }
-    if (!tier::make_pager(g_pg, gran, ptok, MAXS, n_ctx, arr, pool_tokens, {dev}, {keep}) || g_pg.pool_tokens() < PT) return false;
+    int pages = 0; if (!tier::make_pager(g_pg, gran, ptok, MAXS, n_ctx, arr, pool_tokens, {dev}, {keep}, &pages) || g_pg.pool_tokens() < PT) return false;
+    std::vector<bool> gl; for (auto& l : g_L) gl.push_back(!l.swa); g_stage.init(g_pg, pages, gl, MAXS);
     CK(cudaMalloc(&g_kvtab, (size_t)h.n_layer * 2 * MAXS * sizeof(void*)));
     g_kvtab_h.resize((size_t)h.n_layer * 2 * MAXS);
     for (int il = 0; il < h.n_layer; il++) {
@@ -210,7 +214,7 @@ static bool g_prof = false; static std::vector<std::pair<std::string, cudaEvent_
 static void P(const char* label) { if (!g_prof) return; cudaEvent_t e; CK(cudaEventCreate(&e)); CK(cudaEventRecord(e, g_st)); g_ev.push_back({label, e}); }
 static void decode_step(int nc) {
     const Hp& h = g_h; const int E = h.E, HQ = h.H * h.hd, HK = h.HK * h.hd; cudaStream_t st = g_st;
-    P("start");
+    P("start"); g_stage.begin(0, st);
     eng::embed_norm(g_emb, g_tp, E, h.eps, g_x, st, nc);
     eng::act_fused(eng::ACT_NORM, E, g_x, 1, nullptr, 0, g_L[0].attn_norm, h.eps, nullptr, 0, nullptr, nullptr, g_ae, st, nullptr, 0, nc);
     P("embed+norm");
@@ -218,13 +222,14 @@ static void decode_step(int nc) {
         Layer& l = g_L[il];
         gemv(l.q, g_ae, nc, g_q, st); P("gemv q"); gemv(l.gate, g_ae, nc, g_g, st); P("gemv gate"); gemv(l.kv, g_ae, nc, g_kv, st); P("gemv kv");
         const int nsplit = l.swa ? g_split_swa : g_split_glob;
+        g_stage.before(0, il, st);
         if (nsplit > 1)
             eng::attention_split(g_q, g_kv, l.q_norm, l.k_norm, h.H, h.HK, h.eps, g_tp, h.base, l.swa, l.d_kc, l.d_vc, l.nslots,
-                                 l.swa ? h.n_swa : 0, 1.f / sqrtf((float)h.hd), g_att, g_g, g_aq, nc, nsplit, g_pm, g_pl, g_pacc, g_counter, st);
+                                 l.swa ? h.n_swa : 0, 1.f / sqrtf((float)h.hd), g_att, g_g, g_aq, nc, nsplit, g_pm, g_pl, g_pacc, g_counter, st, g_stage.table<__half>(0, il, 0), g_stage.table<__half>(0, il, 1));
         else if (!eng::attention_fused(g_q, g_kv, g_kv + HK, l.q_norm, l.k_norm, h.H, h.HK, h.eps, g_tp, h.base, l.swa, l.kc[0], l.vc[0], l.nslots,
                                        l.swa ? h.n_swa : 0, 1.f / sqrtf((float)h.hd), g_att, g_g, g_aq, g_counter, st, nc, 2 * HK, l.d_kc, l.d_vc))
             throw std::runtime_error("attention_fused shape");
-        P("attention");
+        g_stage.after(0, il, st); P("attention");
         gemv(l.o, g_aq, nc, g_o, st); P("gemv o");
         eng::act_fused(eng::ACT_POSTNORM, E, g_o, 1, g_x, 1, l.ffn_norm, h.eps, l.post_attn_norm, 1e-8f, g_x, nullptr, g_ae, st, nullptr, 0, nc); P("act");
         gemv(l.up, g_ae, nc, g_u, st); P("gemv up"); gemv(l.fgate, g_ae, nc, g_fg, st); P("gemv fgate");
@@ -281,18 +286,19 @@ static void prefill(const int* toks, int T, int p0, int slot, const float* embd 
 namespace pe {
 static int* g_htp = nullptr; static float* g_hlog = nullptr;
 static std::map<int, cudaGraphExec_t> g_graphs;
-static int g_sp_swa = 8, g_sp_glob = 32, g_long_from = 256;
-static cudaGraphExec_t graph(int nc, int maxpos) {
+static int g_sp_swa = 8, g_sp_glob = 32, g_long_from = 0;   // 0: also the first tokens use the split attention, whose values do not depend on the other rows of the step
+static bool g_built = false; bool step_built() { return g_built; }
+static cudaGraphExec_t graph(int nc, int maxpos) { g_built = false;
     const int bucket = maxpos < std::min(g_long_from, 4096) ? 0 : maxpos < 8192 ? 1 : maxpos < 65536 ? 2 : 3;
     const int key = nc * 8 + bucket;
-    auto it = g_graphs.find(key); if (it != g_graphs.end()) return it->second;
+    if (g_stage.active) { if (auto e = g_stage.find(key)) return e; } else if (auto it = g_graphs.find(key); it != g_graphs.end()) return it->second;
     g_split_swa = bucket ? g_sp_swa : 1;
     g_split_glob = bucket == 0 ? 1 : bucket == 1 ? g_sp_glob : bucket == 2 ? 128 : 256;
-    CK(cudaStreamBeginCapture(g_st, cudaStreamCaptureModeGlobal));
+    CK(cudaStreamBeginCapture(g_st, cudaStreamCaptureModeThreadLocal));
     decode_step(nc);
     cudaGraph_t g; CK(cudaStreamEndCapture(g_st, &g));
-    cudaGraphExec_t ge; CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
-    g_graphs[key] = ge; return ge;
+    cudaGraphExec_t ge = g_stage.build(g); if (!ge) { g_built = true; return ge; }
+    g_built = true; if (g_stage.active) g_stage.keep(key, ge); else g_graphs[key] = ge; return ge;
 }
 static int g_map[MAXS] = {0, 1, 2, 3};
 static void set_map(int nc, const int* slots) {
@@ -323,7 +329,7 @@ bool init(const char* model_path, int n_ctx, int pool_tokens) {
     {   // bf16 token embeddings in pinned mapped host memory (one row per token over PCIe)
         const auto& te = f->tensor("token_embd.weight");
         void* hp; CK(cudaHostAlloc(&hp, (size_t)h.V * h.E * 2, cudaHostAllocMapped));
-        memcpy(hp, te.data, (size_t)h.V * h.E * 2); CK(cudaHostGetDevicePointer(&g_emb, hp, 0));
+        memcpy(hp, te.data, (size_t)h.V * h.E * 2); CK(cudaHostGetDevicePointer(&g_emb, hp, 0)); g_emb_h = hp;
     }
     const int nth = std::max(4u, std::thread::hardware_concurrency() - 2);
     if (!load(*f, n_ctx, pool_tokens, nth)) return false;
@@ -371,7 +377,8 @@ static void run_step(int nc, const int* slots, const int* toks, const int* pos) 
     int maxpos = 0;
     for (int c = 0; c < MAXS; c++) { g_htp[2 * c] = c < nc ? toks[c] : 0; g_htp[2 * c + 1] = c < nc ? pos[c] : 0; if (c < nc) maxpos = std::max(maxpos, pos[c]); }
     CK(cudaMemcpyAsync(g_tp, g_htp, 8 * MAXS, cudaMemcpyHostToDevice, g_st));
-    CK(cudaGraphLaunch(graph(nc, maxpos), g_st));
+    if (maxpos >= g_long_from) g_stage.prepare(nc, g_map, pos); else g_stage.active = false;
+    if (const auto ge = graph(nc, maxpos)) CK(cudaGraphLaunch(ge, g_st)); else decode_step(nc);   // null: no memory for the graph
 }
 void decode(int nc, const int* toks, const int* pos, float* logits_out) {
     if (nc > g_slots) throw std::runtime_error("decode: more columns than agent slots");   // slots above g_slots have no rings (null in g_kvtab); all kernels run over columns < nc only
@@ -379,7 +386,15 @@ void decode(int nc, const int* toks, const int* pos, float* logits_out) {
     CK(cudaMemcpyAsync(g_hlog, g_logits, (size_t)nc * g_h.V * 4, cudaMemcpyDeviceToHost, g_st)); CK(cudaStreamSynchronize(g_st));
     memcpy(logits_out, g_hlog, (size_t)nc * g_h.V * 4);
 }
+// ---- trained draft head: h = residual stream after the last layer, which every card has complete
+static std::unique_ptr<mhead::Drafter> g_dh; static int g_hpre = 0;   // > 0: the last run was a prompt batch of this many tokens
+bool draft_init(const char* dir) try { std::vector<mhead::Card> c; if (g_out.type != 23) throw std::runtime_error("output.weight is not IQ4_XS"); c.push_back({0, g_st, g_out.w, 0, g_h.V, g_out_norm}); g_dh.reset(new mhead::Drafter(dir, g_h.E, g_h.V, (const uint16_t*)g_emb_h, c)); fprintf(stderr, "draft head: rank %d, %zu table entries\n", g_dh->H.r, g_dh->H.ent.size() / 2); return true; } catch (const std::exception& e) { fprintf(stderr, "draft head: off, %s\n", e.what()); return false; }
+bool draft_head() { return (bool)g_dh; }
+int draft_next(int row, int x1, float* margin, const int* more, int n_more) { const float* h[1] = {g_hpre ? p_x + (size_t)(g_hpre - 1) * g_h.E : g_x + (size_t)row * g_h.E}; return g_dh->draft(h, x1, margin, more, n_more); }
+void draft_hidden(int row, float* h) { CK(cudaMemcpy(h, g_hpre ? p_x + (size_t)(g_hpre - 1) * g_h.E : g_x + (size_t)row * g_h.E, (size_t)g_h.E * 4, cudaMemcpyDeviceToHost)); }
+int draft_scores(const int** c, const float** s) { *c = g_dh->c.data(); *s = g_dh->score.data(); return (int)g_dh->c.size(); }
 void decode_topk(int nc, const int* slots, const int* toks, const int* pos, float* vals_out, int* toks_out) {
+    g_hpre = 0;
     for (int c = 0; c < nc; c++) if (nc > g_slots || slots[c] >= g_slots) throw std::runtime_error("decode: no such agent slot");
     run_step(nc, slots, toks, pos);
     CK(cudaMemcpyAsync(vals_out, g_tkv, (size_t)nc * TOPK * 4, cudaMemcpyDeviceToHost, g_st));
@@ -387,6 +402,7 @@ void decode_topk(int nc, const int* slots, const int* toks, const int* pos, floa
     CK(cudaStreamSynchronize(g_st));
 }
 void prefill_topk(int slot, const int* toks, int n, int p0, float* vals_out, int* toks_out) {
+    g_hpre = n;
     ::prefill(toks, n, p0, slot);
     eng::topk(g_logits + (size_t)slot * g_h.V, g_h.V, 1, TOPK, 0, g_tkv, g_tki, g_st);
     CK(cudaMemcpyAsync(vals_out, g_tkv, TOPK * 4, cudaMemcpyDeviceToHost, g_st)); CK(cudaMemcpyAsync(toks_out, g_tki, TOPK * 4, cudaMemcpyDeviceToHost, g_st));

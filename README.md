@@ -55,12 +55,14 @@ No need for CUDA, a compiler or Docker.
 
 | What you run | Works from | Recommended | Why |
 | --- | --- | --- | --- |
-| Muse Glimmer on a 24 GB card or on two 16 GB cards | 16 GB | 16 GB | everything fits on the cards |
+| Muse Glimmer on a 24 GB card or on two 16 GB cards | 16 GB | 16 GB | the model fits on the cards; very long contexts can go to RAM, up to 8 GB if there is enough |
 | Muse Glimmer on a single P100, GP100 or 1080 Ti | 16 GB | 32 GB | context that does not fit on the card goes to RAM, up to 8 GB |
 | Cascade 3 | 16 GB, not tried | 32 GB | everything fits on the card; the RAM helps to load the 19 GB file faster |
-| Qwen4 | 16 GB, but slower | 32 GB | its 22 GB table should fit into free memory; what does not fit is read from the disk |
+| Qwen4 | 16 GB, but slower | 32 GB | its 22 GB table should fit into free memory; what does not fit is read from the disk. Context that does not fit on the card also goes to RAM |
 | NemoChonk | 24 GB, calculated, not tried | 32 GB | about 10 GB of the model are in RAM; it does not start if too little memory is free |
 | Qwen4 and Muse Glimmer at the same time | 32 GB, but slower | 48 GB, or 64 GB if Muse runs on a single small card | the needs of both add up |
+
+Tenseries calculates before every start how much RAM a model can need in the worst case. If too little would stay free, it does not start and names the largest setting that fits.
 
 Rule of thumb: a lot of VRAM and only Muse? 16 GB is fine. In all other cases, get at least 32 GB. The values are calculated from what the engines use on my computer with 54 GB; I have not tried smaller ones.
 
@@ -148,36 +150,41 @@ NemoChonk needs about 90 seconds to start. It learns which parts of the model ar
 
 The number of processor cores matters for NemoChonk. With the engine limited to 8 cores it wrote about 29 tokens per second, with 4 cores about 19 (one request, one run each, on the virtual machine we test on). A real small processor may behave differently.
 
-After a start, Qwen4 first loads its n-gram table (22 GB) into free memory. That takes less than a minute from a fast SSD and longer from a hard disk. Until it is done, or if there is not enough free memory for all of it, Qwen4 writes more slowly. The monitor page shows the state.
+After a start, Qwen4 first loads its n-gram table (22 GB) into free memory. That takes less than a minute from a fast SSD and longer from a hard disk. Until it is done, or if there is not enough free memory for all of it, Qwen4 writes more slowly. Put the model on an SSD if you have less than about 32 GB of memory, because the missing part is then read from the drive all the time. The monitor page shows the state.
 
 ### Even faster for agents and repeated text (Qwen4)
 
-The setting "Guess the next words" lets Qwen4 guess up to three words ahead and check the guesses in the same step. The guesses come from the text so far and from a small trained helper (7 MB, included in the download, trained mostly on agent work with code). Wrong guesses are thrown away, so the answers do not get worse. A new installation has it switched on; after an update from version 0.2.0 or older it is off until you switch it on in the settings on the monitor page. Tokens per second, on a warm card:
+The setting "Guess the next words" lets Qwen4 guess up to three words ahead and check the guesses in the same step. The guesses come from the text so far and from a small trained helper (9 MB, included in the download, trained mostly on agent work with code). Wrong guesses are thrown away, so the answers do not get worse. The helper learned mostly from English text and code and some German, so these gain most. In other languages, for example Spanish, Chinese or Russian, it guesses right less often, so there is little or no extra speed there. Qwen4 notices that and then hardly guesses, so it does not get slower. A new installation has it switched on; after an update from version 0.2.0 or older it is off until you switch it on in the settings on the monitor page. Tokens per second, on a warm card:
 
 | Text | Off | On |
 | --- | --- | --- |
-| Copying a list, one request | 90 | 170 |
-| Agent-style tasks with code, one request (mean of 4) | 89 | 109 |
-| The same, 2 requests together | 95 | 103 |
-| The same, 3 requests together | 114 | 125 |
-| Normal chat, one request (mean of 4) | 91 | 91 |
+| Copying a list, one request | 86 | 168 |
+| Agent-style tasks with code, one request (mean of 4) | 89 | 115 |
+| The same, 2 requests together | 95 | 106 |
+| The same, 3 requests together | 112 | 122 |
+| The same, 4 requests together | 129 | 136 |
+| Normal chat, one request (mean of 4) | 90 | 99 |
+| Normal chat, 2 requests together | 136 | 141 |
+| Normal chat, 3 or 4 requests together | 165 / 187 | 166 / 185 |
 
-It works while up to three requests are writing. It needs about 200 MB of card memory; a third of that is taken from the context memory (about 6,000 tokens).
-
-In the text of version 0.3.0 we gave 111 instead of 90 for agent-style tasks. That was measured on a cooler card; on a warm one, 0.3.0 with its single guess reaches 105.
+It works while up to three requests are writing; with four, it writes without guesses until one of them is done. It needs about 200 MB of card memory; a third of that is taken from the context memory (about 6,000 tokens).
 
 ### Even faster for agents and repeated text (Muse Glimmer)
 
-Muse Glimmer has the same setting since version 0.4.0. It guesses only from the text so far, there is no trained helper for it yet, and it needs no extra card memory. A new installation has it switched on; after an update it is off until you switch it on in the settings on the monitor page. Tokens per second, off and on, on warm cards:
+Muse Glimmer has the same setting. Since version 0.5.0 it also has its own small trained helper (17 MB, included in the download); it needs about 15 MB of card memory. On P100 and GP100 it guesses while up to four requests are writing, on the other cards up to three. Like the helper of Qwen4, it learned mostly from English, code and some German; other languages gain little. A new installation has the setting switched on; after an update from a version that had it off, it stays off until you switch it on in the settings on the monitor page. Tokens per second of all requests together, off and on, on warm cards:
 
 | Text | GP100 + P100 | P6000 | One GP100 |
 | --- | --- | --- | --- |
-| Agent-style task with code, one request | 44 → 52 | 24 → 29 | 28 → 33 |
-| The same, 2 requests together | 62 → 69 | 37 → 40 | 40 → 44 |
-| The same, 3 requests together | 76 → 81 | 43 → 45 | 48 → 52 |
-| Copying a list, one request | 43 → 80 | 24 → 45 | 28 → 50 |
+| Agent-style tasks with code, one request | 43 → 61 | 24 → 36 | 28 → 40 |
+| The same, 2 requests together | 60 → 82 | 36 → 45 | 39 → 51 |
+| The same, 3 requests together | 74 → 97 | 43 → 49 | 47 → 59 |
+| The same, 4 requests together | 80 → 101 | not measured | 50 → 62 |
+| Normal answers, one request | 47 → 55 | 25 → 32 | 29 → 35 |
+| Thinking, 2 requests together | 73 → 79 | 43 → 46 | 47 → 50 |
+| Thinking, 3 requests together | 85 → 89 | 49 → 49 | 54 → 56 |
+| Thinking, 4 requests together | 98 → 102 | not measured | 62 → 63 |
 
-These tasks suit guessing well. Calculated from recorded real sessions, the gain is smaller: 7 to 10% for agent work and about 1% for normal chat. When long conversations are partly in RAM, it is smaller still, and chat can then lose a fraction of a percent.
+These tasks suit guessing well; in real work the gain can be smaller.
 
 ### Even faster, slightly less exact
 
@@ -189,6 +196,19 @@ The numbers above are with the exact settings, which are the default. If you can
 | fp16 attention | P100, GP100 | only for very long contexts: with 100,000 tokens on two cards, writes about 5% faster (36 instead of 34.5 tokens per second), but reads about 5% slower. No gain with short ones |
 
 We have only checked the accuracy with short tests, so try them with your own work. Both can be switched off again at any time.
+
+### Do the answers stay as good?
+
+We gave the same questions to unmodified llama.cpp (b13793) and to Tenseries, both with their most accurate settings and the same model files, and found no loss of quality. Right answers to hard questions (maths, code, science, tasks with tools):
+
+| Model | Questions | llama.cpp | Tenseries | Difference, 95% range |
+| --- | --- | --- | --- | --- |
+| Qwen4 | 499 | 75.4% | 77.4% | -0.5 to +4.5 points |
+| Muse Glimmer | 299 | 81.9% | 82.9% | -1.6 to +3.6 points |
+| Cascade 3 | 160 | 57.5% | 58.1% | -4.8 to +6.0 points |
+| NemoChonk | 160 | 51.9% | 53.1% | -3.1 to +5.6 points |
+
+The differences are small enough to be chance, so this does not mean that Tenseries answers better. It also does not prove that there is no loss at all: the last column shows how large one could still be. With 1,000 short questions per model, the two were between 0.8 points behind (Cascade 3) and 1.5 points ahead (Qwen4), also within chance. For Qwen4, Muse Glimmer and Cascade 3 we also compared the raw numbers with an exact calculation: Tenseries was closer to it than llama.cpp. For NemoChonk we could not check this.
 
 ### Compared with llama.cpp
 

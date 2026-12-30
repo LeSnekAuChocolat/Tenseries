@@ -83,6 +83,7 @@ ex "$TS" restart; has "Ready."; ex "$TS" status; has "ready"; has "50% of its 22
 kill -KILL "$(cat "$HOME/.config/tenseries/tenseries.pid")"; sleep 0.5; ex "$TS" start; has "Ready."; [ "$(pgrep -fc "^$HOME/.*bin/pe-")" = 1 ] || bad "old engine still running"; ok "start after a crash of the server"
 "$TS" stop > /dev/null; python3 -m http.server --bind 127.0.0.1 $((PORT+1)) > /dev/null 2>&1 & BP=$!; sleep 1.5
 ex "$TS" start; kill $BP; [ $RC != 0 ] || bad "engine port in use"; has "used by another program"; ok "clear message when an engine port is in use"
+sleep 0.5; "$TS" stop > /dev/null; PE_RAM_RESERVE_GB=5000 ex timeout 60 "$TS" start; [ $RC = 1 ] || bad "start without enough memory: exit code $RC"; has "worst case"; has "no model is running yet"; "$TS" stop > /dev/null; ok "too little memory: not started, with the reason"
 sleep 0.5; ex "$TS" start; has "Ready."
 ex sh "$U/install.sh" --no-setup; ex "$TS" restart; has "Ready."; [ "$("$TS" key)" = "$K" ] || bad "key changed"; ok "update keeps key and settings"
 fi

@@ -55,10 +55,16 @@ The smallest model needs a card with about 10.5 GB (12 GB for the P100 kind). It
 **It is slow on a 1080 Ti or another 11 or 12 GB card.**
 The model just fits. When the desktop or a browser uses the same card, parts of the model move to RAM and it gets much slower. Connect the monitor to another card or to the mainboard if you can, and close programs that use the card. A request with an image can take about a minute, because the computer's processor handles the image.
 
+**Muse Glimmer on two cards: "card-to-card copies OFF" in the log.**
+At every start the program copies test data directly from card to card and compares it. On some computers these copies arrive with errors, mostly when the IOMMU (a memory protection of the mainboard) is on. The program then copies through RAM instead: the answers are right, but it is a little slower. To get the direct copies back, start Linux with the kernel option `iommu=pt`, or turn the IOMMU off in the BIOS if you do not need it for virtual machines. The same helps if the start hangs before this line appears in the log.
+
 **The card gets very hot.**
 Tesla cards have no fan of their own, and the airflow of a normal case is not enough. They need an air duct with fans that push air straight through the card, for example a 3D-printed duct with two strong 40 mm fans. Watch the temperature on the monitor page. You can limit the power, for example to 180 W: `sudo nvidia-smi -i 0 -pl 180`. It is reset at every restart of the computer.
 
 ## Starting
+
+**"not started: worst case ... GB".**
+Before every start, Tenseries adds up how much memory (RAM) the model can need in the worst case, including context in RAM and video frames. If too little would stay free for the rest of the computer (a quarter of the memory, at least 3 and at most 6 GB), it does not start. Close other programs, or set a smaller value for the context in RAM; the message names the largest one that fits. It tries again by itself every minute.
 
 **"could not start" with "out of memory".**
 Something else is using the card, often the desktop or another AI program. `nvidia-smi` lists the programs. Close them, or lower "context memory" on the settings page of the monitor and restart the engine.

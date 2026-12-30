@@ -42,7 +42,7 @@ bool attention_fused(const float* q, const float* k, const float* v, const float
 // pacc: [slot][head][nsplit][128] scratch.
 void attention_split(float* q, const float* kv, const float* wq, const float* wk, int nhq, int nhk, float eps, const int* tp, float base,
                      bool rope, __half** kcs, __half** vcs, int nslots, int window, float scale, float* out, const float* g, ActIn& in,
-                     int nc, int nsplit, float* pm, float* pl, float* pacc, unsigned* counters, cudaStream_t st);   // counters: zeroed, one per slot
+                     int nc, int nsplit, float* pm, float* pl, float* pacc, unsigned* counters, cudaStream_t st, __half** kcr = nullptr, __half** vcr = nullptr);   // counters: zeroed, one per slot; kcr / vcr: where the caches are read (kvstage.hpp), written to both
 // exact top-K (unsorted) of each of `rows` logits rows of length n; indices offset by idx_offset
 void topk(const float* logits, int n, int rows, int K, int idx_offset, float* vals, int* idx, cudaStream_t st);
 } // namespace eng

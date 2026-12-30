@@ -8,6 +8,7 @@
 #include "engine_api.h"
 #include "../../common/cpu.h"
 #include "../../common/live.h"
+#include "../../common/chat_tokens.h"
 #include "../../common/video.h"
 #include <fstream>
 #include <csignal>
@@ -726,7 +727,7 @@ int main(int argc, char** argv) { cpu::rest();
             json data = oaicompat_chat_params_parse(g_vocab, body, C.chat, files, session, true);
             if (!files.empty() && !g_mctx) throw std::invalid_argument("image input needs the server started with an mmproj");
             r = std::make_shared<Request>();
-            r->prompt = tokenize_chat_prompt(g_vocab, g_mctx, session, files, false, mtmd_helper_init_opt_default()); r->np = (int)r->prompt.size();
+            r->prompt = tokenize_chat_prompt(g_vocab, g_mctx, session, files, chat_tokens::whole(g_vocab, session.prompt()), mtmd_helper_init_opt_default()); r->np = (int)r->prompt.size();
             r->params = server_schema::eval_llama_cmpl_schema(g_vocab, g_params, g_bias_eog, data);
             if (session.has_template()) {
                 session.apply_sampling(r->params.sampling);
@@ -746,7 +747,7 @@ int main(int argc, char** argv) { cpu::rest();
             json body = server_chat_convert_anthropic_to_oai(json::parse(req.body)); effort(body);
             std::vector<raw_buffer> files; common_chat_session session;
             json data = oaicompat_chat_params_parse(g_vocab, body, C.chat, files, session, true);
-            auto toks = tokenize_chat_prompt(g_vocab, g_mctx, session, files, false, mtmd_helper_init_opt_default(), true);
+            auto toks = tokenize_chat_prompt(g_vocab, g_mctx, session, files, chat_tokens::whole(g_vocab, session.prompt()), mtmd_helper_init_opt_default(), true);
             send_json(res, json{ {"input_tokens", (int)toks.size()} });
         } catch (const std::exception& e) { send_error(res, e.what(), ERROR_TYPE_INVALID_REQUEST); }
     });

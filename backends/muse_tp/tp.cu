@@ -17,6 +17,7 @@
 #include "../../common/ops.cuh"
 #include "../../common/prefill.cuh"
 #include "../../common/tiermem.hpp"
+#include "../../common/kvstage.hpp"
 #include "ggml.h"
 #include <cuda_runtime.h>
 #include <cuda.h>
@@ -25,6 +26,7 @@
 #include <cmath>
 #include <cstring>
 #include <map>
+#include <random>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -34,6 +36,8 @@
 using namespace eng;
 static constexpr int NG = 2;
 static constexpr int MAXS = 4;     // decode slots (sequences) per step
+static constexpr int MAXR = 6;     // rows per step: further ones are guesses, several rows then belong to one slot
+static_assert(MAXR <= QMAT_EXACT_COLS && MAXR >= MAXS, "a step may only have as many rows as give the same bits as one row alone");
 static constexpr int TOPK = 128;   // candidates per slot and GPU returned for sampling
 
 struct LayerS {
@@ -63,13 +67,20 @@ struct Shard {
     int* ptp;
     PrefillScratch psc;
     cudaEvent_t pev[2];
-    __half** kvtab;                // device [n_layer][2][MAXS]: K then V cache pointer of the slot that decode column c uses
+    // card-to-card copies through RAM (only when the start check turned peer copies off): pinned stage of this card's sends, the stream that
+    // receives the other card's sends, and events (sx: staged on this card, rxd: received by this card)
+    float* stage = nullptr; size_t stage_bytes = 0; cudaStream_t rx = nullptr; cudaEvent_t sx = nullptr, rxd = nullptr;
+    __half** kvtab;                // device [n_layer][2][MAXR]: K then V cache pointer of the slot that decode column c uses
     std::vector<__half*> kvtab_h;  // host copy (identity mapping at load)
 };
+static Shard* g_peer_of[2];         // the other card's shard, set at start (for xcopy in gemm_send)
 #ifndef PT_
 #define PT_ 1024
 #endif
 static constexpr int PT = PT_;    // prefill batch (tokens per GEMM)
+// Card-to-card copies are checked at start (p2p_setup): with the IOMMU on, peer copies can report success and deliver wrong bytes on some
+// computers. If the check fails, or peer access is missing: no peer access at all, and partial sums go through pinned RAM (xcopy).
+static bool g_p2p = true;
 // SWA ring size = window + PT: a prefill batch writes all its K/V before attending, so the ring must also keep the window
 // of the batch's first token (window 2048 alone let the batch overwrite positions that its early queries still read)
 static int swa_ring(int n_swa, int n_ctx) { return std::min(n_swa + PT, n_ctx); }
@@ -107,7 +118,7 @@ static void set_shares(std::vector<QMat*> v) {
 // graphs keep plain contiguous addressing. SWA layers keep their small per-slot rings. g_pool_tok = 0: fixed allocation.
 static int g_pool_tok = 0, g_ptok = 0, g_layers_ram = 0;   // g_ptok: tokens per page = g_gran / (bytes per token of one layer's K)
 static size_t g_gran = 0;          // physical chunk bytes (VMM granularity)
-static kvp::Pager g_pg;
+static kvp::Pager g_pg; static kvp::Stage g_stage;
 #define DK(x) do { CUresult r_ = (x); if (r_ != CUDA_SUCCESS) { const char* m_ = nullptr; cuGetErrorString(r_, &m_); fprintf(stderr, "CU %s @%d: %s\n", #x, __LINE__, m_ ? m_ : "?"); exit(1); } } while (0)
 static void* g_emb_host = nullptr;   // bf16 token embeddings in pinned, mapped host memory (env EMB_GPU=1 keeps them on the GPUs)
 static void load_shard(const gguf::File& f, const Hp& h, Shard& s, int n_ctx, int nth) {
@@ -159,30 +170,32 @@ static void load_shard(const gguf::File& f, const Hp& h, Shard& s, int n_ctx, in
         set_shares({&l.up, &l.fgate});
         s.L.push_back(l);
     }
-    CK(cudaMalloc(&s.kvtab, (size_t)h.n_layer * 2 * MAXS * sizeof(void*)));
-    s.kvtab_h.resize((size_t)h.n_layer * 2 * MAXS);
+    CK(cudaMalloc(&s.kvtab, (size_t)h.n_layer * 2 * MAXR * sizeof(void*)));
+    s.kvtab_h.resize((size_t)h.n_layer * 2 * MAXR);
     for (int il = 0; il < h.n_layer; il++) {
         LayerS& l = s.L[il];
-        for (int c = 0; c < MAXS; c++) { s.kvtab_h[(il * 2) * MAXS + c] = l.kc[c]; s.kvtab_h[(il * 2 + 1) * MAXS + c] = l.vc[c]; }
-        l.d_kc = s.kvtab + (il * 2) * MAXS; l.d_vc = s.kvtab + (il * 2 + 1) * MAXS;
+        for (int c = 0; c < MAXR; c++) { s.kvtab_h[(il * 2) * MAXR + c] = l.kc[c % MAXS]; s.kvtab_h[(il * 2 + 1) * MAXR + c] = l.vc[c % MAXS]; }
+        l.d_kc = s.kvtab + (il * 2) * MAXR; l.d_vc = s.kvtab + (il * 2 + 1) * MAXR;
     }
     CK(cudaMemcpy(s.kvtab, s.kvtab_h.data(), s.kvtab_h.size() * sizeof(void*), cudaMemcpyHostToDevice));
-    for (float** p : {&s.x, &s.a}) CK(cudaMalloc(p, MAXS * h.E * 4));
-    for (float** p : {&s.q, &s.g, &s.att}) CK(cudaMalloc(p, MAXS * HQl * 4));
-    CK(cudaMalloc(&s.k, MAXS * 2 * HKl * 4)); s.v = s.k + HKl;    // per slot: k then v (merged kv GEMV writes both)
-    for (float** p : {&s.u, &s.fg}) CK(cudaMalloc(p, MAXS * Fl * 4));
-    for (int pr = 0; pr < 2; pr++) { CK(cudaMalloc(&s.o_in[pr], 2 * MAXS * h.E * 4)); CK(cudaMalloc(&s.d_in[pr], 2 * MAXS * h.E * 4)); }
-    CK(cudaMalloc(&s.logits, (size_t)MAXS * (h.V / NG) * 4));
-    s.in_e = actin_alloc(h.E, MAXS); s.in_q = actin_alloc(HQl, MAXS); s.in_ff = actin_alloc(Fl, MAXS);
+    for (float** p : {&s.x, &s.a}) CK(cudaMalloc(p, MAXR * h.E * 4));
+    for (float** p : {&s.q, &s.g, &s.att}) CK(cudaMalloc(p, MAXR * HQl * 4));
+    CK(cudaMalloc(&s.k, MAXR * 2 * HKl * 4)); s.v = s.k + HKl;    // per slot: k then v (merged kv GEMV writes both)
+    for (float** p : {&s.u, &s.fg}) CK(cudaMalloc(p, MAXR * Fl * 4));
+    for (int pr = 0; pr < 2; pr++) { CK(cudaMalloc(&s.o_in[pr], 2 * MAXR * h.E * 4)); CK(cudaMalloc(&s.d_in[pr], 2 * MAXR * h.E * 4)); }
+    CK(cudaMalloc(&s.logits, (size_t)MAXR * (h.V / NG) * 4));
+    s.in_e = actin_alloc(h.E, MAXR); s.in_q = actin_alloc(HQl, MAXR); s.in_ff = actin_alloc(Fl, MAXR);
     CK(cudaStreamCreateWithFlags(&s.st, cudaStreamNonBlocking));
+    if (!g_p2p) { s.stage_bytes = (size_t)std::max(PT, MAXR) * h.E * 4; CK(cudaHostAlloc((void**)&s.stage, s.stage_bytes, cudaHostAllocPortable)); CK(cudaStreamCreateWithFlags(&s.rx, cudaStreamNonBlocking));
+        CK(cudaEventCreateWithFlags(&s.sx, cudaEventDisableTiming)); CK(cudaEventCreateWithFlags(&s.rxd, cudaEventDisableTiming)); }
     for (auto& x : s.side) CK(cudaStreamCreateWithFlags(&x, cudaStreamNonBlocking));
     for (int i = 0; i < 8; i++) { CK(cudaEventCreateWithFlags(&s.fork[i], cudaEventDisableTiming));
         for (int j = 0; j < 3; j++) CK(cudaEventCreateWithFlags(&s.join[i][j], cudaEventDisableTiming)); }
-    CK(cudaMalloc(&s.tp, 8 * MAXS));
-    CK(cudaMalloc(&s.counter, 4 * MAXS)); CK(cudaMemset(s.counter, 0, 4 * MAXS));
-    CK(cudaMalloc(&s.pm, (size_t)MAXS * 16 * 256 * 4)); CK(cudaMalloc(&s.pl, (size_t)MAXS * 16 * 256 * 4));
-    CK(cudaMalloc(&s.pacc, (size_t)MAXS * 16 * 256 * 128 * 4));
-    CK(cudaMalloc(&s.tk_val, (size_t)MAXS * TOPK * 4)); CK(cudaMalloc(&s.tk_idx, (size_t)MAXS * TOPK * 4));
+    CK(cudaMalloc(&s.tp, 8 * MAXR));
+    CK(cudaMalloc(&s.counter, 4 * MAXR)); CK(cudaMemset(s.counter, 0, 4 * MAXR));
+    CK(cudaMalloc(&s.pm, (size_t)MAXR * 16 * 256 * 4)); CK(cudaMalloc(&s.pl, (size_t)MAXR * 16 * 256 * 4));
+    CK(cudaMalloc(&s.pacc, (size_t)MAXR * 16 * 256 * 128 * 4));
+    CK(cudaMalloc(&s.tk_val, (size_t)MAXR * TOPK * 4)); CK(cudaMalloc(&s.tk_idx, (size_t)MAXR * TOPK * 4));
     if (!getenv("NO_PREFILL")) {
         s.pin_e = actin_alloc(h.E, PT); s.pin_q = actin_alloc(HQl, PT); s.pin_ff = actin_alloc(Fl, PT);
         for (float** p : {&s.px}) CK(cudaMalloc(p, (size_t)PT * h.E * 4));
@@ -223,8 +236,56 @@ static void P(int d, const char* label, cudaStream_t st) {
 }
 // how partial sums reach the other GPU: 0 = bulk peer copy after the GEMV (default), 1 = GEMV mirrors each row
 static int g_xfer = 0;
+// copy from this card (s) into the other card's (p) buffer, ordered on stream st of s. Peer copies on: one P2P DMA copy (UVA + peer access).
+// Off: D2H into s.stage on st, H2D on the receiver's own stream p.rx, and st waits until it has arrived (so the stage is free again and
+// every event recorded on st afterwards also covers the arrival). No copy here ever addresses the other card's memory from this card.
+static void xcopy(Shard& s, Shard& p, float* dst_on_peer, const float* src, size_t bytes, cudaStream_t st) {
+    if (g_p2p) { CK(cudaMemcpyAsync(dst_on_peer, src, bytes, cudaMemcpyDeviceToDevice, st)); return; }
+    if (bytes > s.stage_bytes) { fprintf(stderr, "xcopy: %zu bytes, stage holds %zu\n", bytes, s.stage_bytes); exit(1); }
+    CK(cudaMemcpyAsync(s.stage, src, bytes, cudaMemcpyDeviceToHost, st)); CK(cudaEventRecord(s.sx, st));
+    CK(cudaSetDevice(p.dev)); CK(cudaStreamWaitEvent(p.rx, s.sx, 0)); CK(cudaMemcpyAsync(dst_on_peer, s.stage, bytes, cudaMemcpyHostToDevice, p.rx)); CK(cudaEventRecord(p.rxd, p.rx));
+    CK(cudaSetDevice(s.dev)); CK(cudaStreamWaitEvent(st, p.rxd, 0));
+}
 static void send_partial(Shard& s, Shard& p, float* src, float* dst_on_peer, int n) {
-    (void)p; if (g_xfer == 0) CK(cudaMemcpyAsync(dst_on_peer, src, (size_t)n * 4, cudaMemcpyDeviceToDevice, s.st));   // UVA + peer access: a P2P DMA copy
+    if (g_xfer == 0) xcopy(s, p, dst_on_peer, src, (size_t)n * 4, s.st);
+}
+// Start check: enable peer access both ways, copy a random pattern both ways in several sizes, compare on the CPU, and time 16 MB.
+// PE_P2P=0 forces the RAM way; PE_P2P_TEST_CORRUPT=1 flips one received byte (test of the fallback). Returns with g_p2p set.
+static void p2p_setup() {
+    const auto t_start = std::chrono::steady_clock::now(); auto ms = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count(); };
+    std::string why; auto ok = [&](cudaError_t e, const char* what) { if (e != cudaSuccess && why.empty()) why = std::string(what) + ": " + cudaGetErrorString(e); cudaGetLastError(); return why.empty(); };
+    int a01 = 0, a10 = 0; ok(cudaDeviceCanAccessPeer(&a01, 0, 1), "cudaDeviceCanAccessPeer"); ok(cudaDeviceCanAccessPeer(&a10, 1, 0), "cudaDeviceCanAccessPeer");
+    const char* force = getenv("PE_P2P"); float gbs[2] = {0, 0}; int bad = 0, checks = 0;
+    if (force && !strcmp(force, "0")) why = "PE_P2P=0";
+    else if (why.empty() && (!a01 || !a10)) why = "the cards report no peer access";
+    for (int d = 0; d < NG && why.empty(); d++) { CK(cudaSetDevice(d)); const cudaError_t e = cudaDeviceEnablePeerAccess(1 - d, 0); if (e != cudaErrorPeerAccessAlreadyEnabled) ok(e, "cudaDeviceEnablePeerAccess"); cudaGetLastError(); }
+    if (why.empty()) {
+        const size_t sizes[] = {4, 4096, 65536 + 12, 1 << 20, (16 << 20) + 4, 16 << 20}, big = (16 << 20) + 4;
+        void* dbuf[NG] = {}; cudaStream_t cs[NG] = {}; uint8_t *hs = nullptr, *hd = nullptr;
+        for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); ok(cudaMalloc(&dbuf[d], big), "cudaMalloc"); ok(cudaStreamCreateWithFlags(&cs[d], cudaStreamNonBlocking), "cudaStreamCreate"); }
+        ok(cudaHostAlloc((void**)&hs, big, cudaHostAllocPortable), "cudaHostAlloc"); ok(cudaHostAlloc((void**)&hd, big, cudaHostAllocPortable), "cudaHostAlloc");
+        std::mt19937_64 rng(std::random_device{}()); const bool corrupt = getenv("PE_P2P_TEST_CORRUPT") && atoi(getenv("PE_P2P_TEST_CORRUPT"));
+        for (int src = 0; src < NG && why.empty(); src++) for (const size_t n : sizes) { const int dst = 1 - src;
+            for (size_t i = 0; i < big; i += 8) { const uint64_t r = rng(); memcpy(hs + i, &r, std::min<size_t>(8, big - i)); }
+            memset(hd, 0, n); CK(cudaSetDevice(dst)); ok(cudaMemset(dbuf[dst], 0, big), "cudaMemset"); ok(cudaDeviceSynchronize(), "sync");
+            CK(cudaSetDevice(src)); ok(cudaMemcpy(dbuf[src], hs, n, cudaMemcpyHostToDevice), "H2D");
+            ok(cudaMemcpyAsync(dbuf[dst], dbuf[src], n, cudaMemcpyDeviceToDevice, cs[src]), "peer copy"); ok(cudaStreamSynchronize(cs[src]), "peer copy");
+            CK(cudaSetDevice(dst)); ok(cudaMemcpy(hd, dbuf[dst], n, cudaMemcpyDeviceToHost), "D2H");
+            if (corrupt && src == 0 && n == (16u << 20)) hd[n / 2 + 1] ^= 0x10;
+            checks++; if (!why.empty()) break; if (memcmp(hs, hd, n)) bad++; }
+        if (why.empty() && bad) why = "card-to-card copy delivered wrong bytes in " + std::to_string(bad) + " of " + std::to_string(checks) + " checks";
+        for (int src = 0; src < NG && why.empty(); src++) {   // link speed, 16 MB, 5 copies
+            cudaEvent_t e0, e1; CK(cudaSetDevice(src)); CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1)); CK(cudaEventRecord(e0, cs[src]));
+            for (int r = 0; r < 5; r++) ok(cudaMemcpyAsync(dbuf[1 - src], dbuf[src], 16 << 20, cudaMemcpyDeviceToDevice, cs[src]), "peer copy");
+            CK(cudaEventRecord(e1, cs[src])); CK(cudaEventSynchronize(e1)); float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1)); gbs[src] = 5.f * (16 << 20) / (ms * 1e6f); cudaEventDestroy(e0); cudaEventDestroy(e1); }
+        for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); if (dbuf[d]) cudaFree(dbuf[d]); if (cs[d]) cudaStreamDestroy(cs[d]); } if (hs) cudaFreeHost(hs); if (hd) cudaFreeHost(hd); cudaGetLastError();
+    }
+    g_p2p = why.empty();
+    if (g_p2p) fprintf(stderr, "card-to-card copies: checked (%d sizes both ways, all bytes right), %.1f GB/s 0->1, %.1f GB/s 1->0, check took %.0f ms\n", checks / 2, gbs[0], gbs[1], ms());
+    else { for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); cudaDeviceDisablePeerAccess(1 - d); cudaGetLastError(); }
+        fprintf(stderr, "WARNING card-to-card copies OFF (%s): partial sums go through RAM instead, slower but correct.%s\n", why.c_str(),
+                force && !strcmp(force, "0") ? "" : " If the IOMMU is on, booting with iommu=pt (next to intel_iommu=on or amd_iommu=on) usually makes peer copies work again."); g_xfer = 0; }
+    CK(cudaSetDevice(0));
 }
 static bool skip(const char* w) { static const char* e = getenv("SKIP"); return e && strstr(e, w); }
 
@@ -259,7 +320,7 @@ static void decode(const Hp& h, Shard* S, int nc) {
     const int E = h.E, HQl = h.H * h.hd / NG, HKl = h.HK * h.hd / NG;
     for (int d = 0; d < NG; d++) {
         Shard& s = S[d]; CK(cudaSetDevice(d));
-        P(d, "start", s.st);
+        P(d, "start", s.st); g_stage.begin(d, s.st);
         embed_norm(s.emb, s.tp, E, h.eps, s.x, s.st, nc);
         act_fused(ACT_NORM, E, s.x, 1, nullptr, 0, s.L[0].attn_norm, h.eps, nullptr, 0, nullptr, nullptr, s.in_e, s.st, &s.L[0].q, g_pfb, nc);
         for (int c = 0; c < nc; c++) { chk("embed x", -1, s.x, E, c, E); chkh("embed xh0", -1, s.in_e.xh0, E, c, E); chkh("embed xh14", -1, s.in_e.xh14, E, c, E); chk("embed asum", -1, s.in_e.asum, E / 8, c, E / 8); }
@@ -277,14 +338,16 @@ static void decode(const Hp& h, Shard* S, int nc) {
             for (int c = 0; c < nc; c++) { chk("q", il, s.q, HQl, c, HQl); chk("g", il, s.g, HQl, c, HQl); chk("kv", il, s.k, 2 * HKl, c, 2 * HKl); }
             const int kvstride = l.kv.w ? 2 * HKl : HKl;     // merged kv output: per slot k then v
             const int nsplit = l.swa ? g_split_swa : g_split_glob;
+            g_stage.before(d, il, s.st);
             if (skip("attn")) {}
             else if (nsplit > 1 && l.kv.w)
                 attention_split(s.q, s.k, l.q_norm, l.k_norm, HQl / h.hd, 1, h.eps, s.tp, h.base, l.swa, l.d_kc, l.d_vc, l.nslots,
-                                l.swa ? h.n_swa : 0, 1.f / sqrtf((float)h.hd), s.att, s.g, s.in_q, nc, nsplit, s.pm, s.pl, s.pacc, s.counter, s.st);
+                                l.swa ? h.n_swa : 0, 1.f / sqrtf((float)h.hd), s.att, s.g, s.in_q, nc, nsplit, s.pm, s.pl, s.pacc, s.counter, s.st, g_stage.table<__half>(d, il, 0), g_stage.table<__half>(d, il, 1));
             else
             attention_fused(s.q, s.k, l.kv.w ? s.k + HKl : s.v, l.q_norm, l.k_norm, HQl / h.hd, 1, h.eps, s.tp, h.base, l.swa,
                             l.kc[0], l.vc[0], l.nslots, l.swa ? h.n_swa : 0, 1.f / sqrtf((float)h.hd), s.att, s.g, s.in_q, s.counter, s.st,
                             nc, kvstride, l.d_kc, l.d_vc);
+            g_stage.after(d, il, s.st);
             P(d, "attention", s.st);
             for (int c = 0; c < nc; c++) { chk("att", il, s.att, HQl, c, HQl); chkh("in_q xh0", il, s.in_q.xh0, HQl, c, HQl); }
             if (!skip("gemv")) qmat_gemv(l.o, s.in_q, s.o_in[par], s.st, nullptr, nc == 1 ? &l.up : nullptr, g_pfb);
@@ -370,7 +433,7 @@ static void gemm_send(Shard& s, const QMat& m, const ActIn& in, int T, float* y,
         gemm_prefill(m, cols_from(in, t0), tc, y + (size_t)t0 * N, s.psc, s.st, t0 > 0);
         CK(cudaEventRecord(s.fork[fi % 8], s.st));
         CK(cudaStreamWaitEvent(s.side[0], s.fork[fi % 8], 0));
-        CK(cudaMemcpyAsync(peer_y + (size_t)t0 * N, y + (size_t)t0 * N, (size_t)tc * N * 4, cudaMemcpyDeviceToDevice, s.side[0]));
+        xcopy(s, *g_peer_of[s.dev], peer_y + (size_t)t0 * N, y + (size_t)t0 * N, (size_t)tc * N * 4, s.side[0]);
     }
     CK(cudaEventRecord(s.join[0][0], s.side[0]));
     CK(cudaStreamWaitEvent(s.st, s.join[0][0], 0));
@@ -490,6 +553,8 @@ static std::vector<float> readf(const std::string& fn) {
 
 // ======================= host API (engine_api.h) =======================
 #include "../../common/engine_api.h"
+#define MH_LAYOUT 0
+#include "../../common/mhead.cuh"
 namespace pe {
 static gguf::File* g_f = nullptr;
 static Hp g_h;
@@ -497,31 +562,32 @@ static Shard g_S[NG];
 static int g_nctx = 0;
 static int* g_htp = nullptr;
 static std::map<int, cudaGraphExec_t> g_graphs;
-static int g_sp_swa = 8, g_sp_glob = 32, g_long_from = 256;
-static float* g_hlog = nullptr;    // pinned host logits [MAXS][V]
+static int g_sp_swa = 8, g_sp_glob = 32, g_long_from = 0;   // 0: also the first tokens use the split attention, whose values do not depend on the other rows of the step
+static float* g_hlog = nullptr;    // pinned host logits [MAXR][V]
 
 static void capture_graph(cudaGraphExec_t& ge, int nc) {
     CK(cudaSetDevice(0));
-    CK(cudaStreamBeginCapture(g_S[0].st, cudaStreamCaptureModeGlobal));
+    CK(cudaStreamBeginCapture(g_S[0].st, cudaStreamCaptureModeThreadLocal));   // thread-local: another thread may use the cards meanwhile (images)
     cudaEvent_t fk, jn; CK(cudaEventCreateWithFlags(&fk, cudaEventDisableTiming));
     CK(cudaEventRecord(fk, g_S[0].st));
     CK(cudaSetDevice(1)); CK(cudaStreamWaitEvent(g_S[1].st, fk, 0)); CK(cudaEventCreateWithFlags(&jn, cudaEventDisableTiming));
     decode(g_h, g_S, nc);
     CK(cudaSetDevice(1)); CK(cudaEventRecord(jn, g_S[1].st));
     CK(cudaSetDevice(0)); CK(cudaStreamWaitEvent(g_S[0].st, jn, 0));
-    cudaGraph_t g; CK(cudaStreamEndCapture(g_S[0].st, &g));
-    CK(cudaGraphInstantiate(&ge, g, nullptr, nullptr, 0));
+    cudaGraph_t g; CK(cudaStreamEndCapture(g_S[0].st, &g)); CK(cudaEventDestroy(fk)); CK(cudaEventDestroy(jn));
+    ge = g_stage.build(g);
 }
+static bool g_built = false; bool step_built() { return g_built; }
+static void launch(cudaGraphExec_t ge, int nc) { if (!ge) { decode(g_h, g_S, nc); return; } CK(cudaSetDevice(0)); CK(cudaGraphLaunch(ge, g_S[0].st)); }   // null: no memory for the graph, the step is started kernel by kernel
 static cudaGraphExec_t graph(int nc, int maxpos) {
     // bucket 0 uses the fused kernel, which holds at most FUSED_MAX_POS (4096) positions per query
     const int bucket = maxpos < std::min(g_long_from, 4096) ? 0 : maxpos < 8192 ? 1 : maxpos < 65536 ? 2 : 3;
     const int key = nc * 8 + bucket;
-    auto it = g_graphs.find(key);
-    if (it != g_graphs.end()) return it->second;
+    g_built = false; if (g_stage.active) { if (auto e = g_stage.find(key)) return e; } else if (auto it = g_graphs.find(key); it != g_graphs.end()) return it->second;
     g_split_swa = bucket ? g_sp_swa : 1;
     g_split_glob = bucket == 0 ? 1 : bucket == 1 ? g_sp_glob : bucket == 2 ? 128 : 256;
     cudaGraphExec_t ge; capture_graph(ge, nc);
-    g_graphs[key] = ge; return ge;
+    g_built = true; if (!ge) return ge; if (g_stage.active) g_stage.keep(key, ge); else g_graphs[key] = ge; return ge;
 }
 
 bool init(const char* model_path, int n_ctx, int pool_tokens) {
@@ -551,7 +617,8 @@ bool init(const char* model_path, int n_ctx, int pool_tokens) {
     g_pool_tok = pool_tokens; g_layers_ram = std::max(0, std::min(h.n_layer, tier::envi("PE_LAYERS_RAM", 0)));   // two 16 GB cards hold all layers: never automatic here
     for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); tier::card_limit(); }
     const int nth = std::max(4u, std::thread::hardware_concurrency() / 2 - 2);
-    for (int d = 0; d < NG; d++) { g_S[d].dev = d; CK(cudaSetDevice(d)); cudaDeviceEnablePeerAccess(1 - d, 0); cudaGetLastError(); }
+    for (int d = 0; d < NG; d++) g_S[d].dev = d;
+    p2p_setup(); for (int d = 0; d < NG; d++) g_peer_of[d] = &g_S[1 - d];
     {
         const auto& te = f.tensor("token_embd.weight");
         CK(cudaSetDevice(0));
@@ -562,14 +629,14 @@ bool init(const char* model_path, int n_ctx, int pool_tokens) {
     f.release();
     if (g_pool_tok > 0) {   // shared KV pool of the global layers: card memory first, the rest in RAM. The image encoder lies on the second card
         std::vector<kvp::Pager::Arr> arr; for (int d = 0; d < NG; d++) for (auto& l : g_S[d].L) if (!l.swa) for (int kv = 0; kv < 2; kv++) { kvp::Pager::Arr a{d, {}}; for (int c = 0; c < MAXS; c++) a.va.push_back((CUdeviceptr)(kv ? l.vc : l.kc)[c]); arr.push_back(a); }
-        const size_t k0 = ((size_t)tier::envi("PE_VRAM_FREE_MB", 350)) << 20; CK(cudaSetDevice(0)); if (!tier::make_pager(g_pg, g_gran, g_ptok, MAXS, n_ctx, arr, g_pool_tok, {0, 1}, {k0, k0 + ((size_t)tier::envi("PE_VISION_MB", 0) << 20)})) return false;
-        g_pool_tok = g_pg.pool_tokens(); }
+        int pages = 0; const size_t k0 = ((size_t)tier::envi("PE_VRAM_FREE_MB", 350) + tier::row_graphs_mb(MAXS, MAXR)) << 20; CK(cudaSetDevice(0)); if (!tier::make_pager(g_pg, g_gran, g_ptok, MAXS, n_ctx, arr, g_pool_tok, {0, 1}, {k0, k0 + ((size_t)tier::envi("PE_VISION_MB", 0) << 20)}, &pages)) return false;
+        g_pool_tok = g_pg.pool_tokens(); std::vector<bool> gl; for (auto& l : g_S[0].L) gl.push_back(!l.swa); g_stage.init(g_pg, pages, gl, MAXR); }
     g_xev.resize(h.n_layer * 2 * NG);
     for (int i = 0; i < (int)g_xev.size(); i++) { CK(cudaSetDevice(i % NG)); CK(cudaEventCreateWithFlags(&g_xev[i], cudaEventDisableTiming)); }
     CK(cudaSetDevice(0));
-    CK(cudaMallocHost(&g_htp, 8 * MAXS));
-    CK(cudaMallocHost(&g_hlog, (size_t)MAXS * h.V * 4));
-    for (int c = 0; c < MAXS; c++) { g_htp[2 * c] = 0; g_htp[2 * c + 1] = 0; }
+    CK(cudaMallocHost(&g_htp, 8 * MAXR));
+    CK(cudaMallocHost(&g_hlog, (size_t)MAXR * h.V * 4));
+    for (int c = 0; c < MAXR; c++) { g_htp[2 * c] = 0; g_htp[2 * c + 1] = 0; }
     if (!getenv("PE_NO_WARMUP")) {   // tune the prefill GEMM algorithms for every batch-size bucket now, not on first use
         auto t0 = std::chrono::steady_clock::now();
         std::vector<int> tk(PT, 0);
@@ -614,21 +681,22 @@ void prefill_nolog(int slot, const int* toks, int n, int p0) {
 }
 // decode column c uses the KV cache of slots[c] (slots == nullptr: identity); the table lives in device memory and is
 // read by the attention kernels at run time, so the captured graphs stay valid
-static int g_map[MAXS] = {0, 1, 2, 3};
+static int g_map[MAXR] = {0, 1, 2, 3, 0, 1};
 static void set_map(int nc, const int* slots) {
     bool ch = false;
     for (int c = 0; c < nc; c++) { const int sl = slots ? slots[c] : c; if (g_map[c] != sl) { g_map[c] = sl; ch = true; } }
     if (!ch) return;
     for (int d = 0; d < NG; d++) {
         Shard& s = g_S[d]; CK(cudaSetDevice(d));
-        for (int il = 0; il < g_h.n_layer; il++) for (int c = 0; c < MAXS; c++) {
-            s.kvtab_h[(il * 2) * MAXS + c] = s.L[il].kc[g_map[c]]; s.kvtab_h[(il * 2 + 1) * MAXS + c] = s.L[il].vc[g_map[c]]; }
+        for (int il = 0; il < g_h.n_layer; il++) for (int c = 0; c < MAXR; c++) {
+            s.kvtab_h[(il * 2) * MAXR + c] = s.L[il].kc[g_map[c]]; s.kvtab_h[(il * 2 + 1) * MAXR + c] = s.L[il].vc[g_map[c]]; }
         CK(cudaMemcpyAsync(s.kvtab, s.kvtab_h.data(), s.kvtab_h.size() * sizeof(void*), cudaMemcpyHostToDevice, s.st));
         CK(cudaStreamSynchronize(s.st));
     }
 }
 int swa_window() { return g_h.n_swa; }
-const double* row_cost() { static const double c[4] = {1, 1.26, 1.53, 1.85}; return c; }   // 22.9 / 28.9 / 35.0 / 42.4 ms (GP100 + P100, warm)
+const double* row_cost() { static const double c[MAXR] = {1, 1.28, 1.55, 1.88, 2.12, 2.37}; return c; }   // 20.9-22.8 / 27.2-29.0 / 33.1-35.0 / 40.4-42.5 / 45.4-47.7 / 50.7-53.1 ms (GP100 + P100, warm, 300-2,500 tokens)
+int max_rows() { return tier::step_rows(MAXS, MAXR); }
 int swa_ring() { return ::swa_ring(g_h.n_swa, g_nctx); }
 bool has_checkpoints() { return g_S[0].L.size() && (g_S[0].L[0].ck_k[0] || !g_S[0].L[0].swa) && !getenv("NO_CKPT"); }
 // copy the SWA rings of `slot` to its checkpoint (save) or back (restore); global-layer KV needs no copy (never overwritten)
@@ -685,13 +753,12 @@ void kv_copy(int dst, int src, int ntok, bool from_ckpt) {
     }
     for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); CK(cudaStreamSynchronize(g_S[d].st)); }
 }
-void decode(int nc, const int* toks, const int* pos, float* logits_out) {
+void decode(int nc, const int* toks, const int* pos, float* logits_out) { g_stage.active = false;
     set_map(nc, nullptr);
     int maxpos = 0;
-    for (int c = 0; c < MAXS; c++) { g_htp[2 * c] = c < nc ? toks[c] : 0; g_htp[2 * c + 1] = c < nc ? pos[c] : 0; if (c < nc) maxpos = std::max(maxpos, pos[c]); }
-    for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); CK(cudaMemcpy(g_S[d].tp, g_htp, 8 * MAXS, cudaMemcpyHostToDevice)); }
-    cudaGraphExec_t ge = graph(nc, maxpos);
-    CK(cudaSetDevice(0)); CK(cudaGraphLaunch(ge, g_S[0].st)); CK(cudaStreamSynchronize(g_S[0].st));
+    for (int c = 0; c < MAXR; c++) { g_htp[2 * c] = c < nc ? toks[c] : 0; g_htp[2 * c + 1] = c < nc ? pos[c] : 0; if (c < nc) maxpos = std::max(maxpos, pos[c]); }
+    for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); CK(cudaMemcpy(g_S[d].tp, g_htp, 8 * MAXR, cudaMemcpyHostToDevice)); }
+    launch(graph(nc, maxpos), nc); CK(cudaStreamSynchronize(g_S[0].st));
     const size_t hv = g_h.V / NG;
     for (int d = 0; d < NG; d++) {
         CK(cudaSetDevice(d));
@@ -709,13 +776,21 @@ void fetch_logits(int row, float* out) {
     for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); CK(cudaStreamSynchronize(g_S[d].st)); }
     memcpy(out, g_hlog, (size_t)g_h.V * 4);
 }
+// ---- trained draft head: h = residual stream after the last layer, which every card has complete
+static std::unique_ptr<mhead::Drafter> g_dh; static int g_hpre = 0;   // > 0: the last run was a prompt batch of this many tokens
+bool draft_init(const char* dir) try { std::vector<mhead::Card> c; for (int d = 0; d < NG; d++) { if (g_S[d].out.type != 23) throw std::runtime_error("output.weight is not IQ4_XS"); c.push_back({d, g_S[d].st, g_S[d].out.w, d * (g_h.V / NG), g_h.V / NG, g_S[d].out_norm}); } g_dh.reset(new mhead::Drafter(dir, g_h.E, g_h.V, (const uint16_t*)g_emb_host, c)); fprintf(stderr, "draft head: rank %d, %zu table entries\n", g_dh->H.r, g_dh->H.ent.size() / 2); return true; } catch (const std::exception& e) { fprintf(stderr, "draft head: off, %s\n", e.what()); return false; }
+bool draft_head() { return (bool)g_dh; }
+int draft_next(int row, int x1, float* margin, const int* more, int n_more) { const float* h[NG]; for (int d = 0; d < NG; d++) h[d] = g_hpre ? g_S[d].px + (size_t)(g_hpre - 1) * g_h.E : g_S[d].x + (size_t)row * g_h.E; return g_dh->draft(h, x1, margin, more, n_more); }
+void draft_hidden(int row, float* h) { CK(cudaSetDevice(0)); CK(cudaMemcpy(h, g_hpre ? g_S[0].px + (size_t)(g_hpre - 1) * g_h.E : g_S[0].x + (size_t)row * g_h.E, (size_t)g_h.E * 4, cudaMemcpyDeviceToHost)); }
+int draft_scores(const int** c, const float** s) { *c = g_dh->c.data(); *s = g_dh->score.data(); return (int)g_dh->c.size(); }
 void decode_topk(int nc, const int* slots, const int* toks, const int* pos, float* vals_out, int* toks_out) {
+    g_hpre = 0;
     set_map(nc, slots);
     int maxpos = 0;
-    for (int c = 0; c < MAXS; c++) { g_htp[2 * c] = c < nc ? toks[c] : 0; g_htp[2 * c + 1] = c < nc ? pos[c] : 0; if (c < nc) maxpos = std::max(maxpos, pos[c]); }
-    for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); CK(cudaMemcpy(g_S[d].tp, g_htp, 8 * MAXS, cudaMemcpyHostToDevice)); }
-    cudaGraphExec_t ge = graph(nc, maxpos);
-    CK(cudaSetDevice(0)); CK(cudaGraphLaunch(ge, g_S[0].st));
+    for (int c = 0; c < MAXR; c++) { g_htp[2 * c] = c < nc ? toks[c] : 0; g_htp[2 * c + 1] = c < nc ? pos[c] : 0; if (c < nc) maxpos = std::max(maxpos, pos[c]); }
+    for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); CK(cudaMemcpy(g_S[d].tp, g_htp, 8 * MAXR, cudaMemcpyHostToDevice)); }
+    if (maxpos >= g_long_from) g_stage.prepare(nc, g_map, pos); else g_stage.active = false;
+    launch(graph(nc, maxpos), nc);
     // per GPU: [nc][TOPK] candidates -> output [slot][gpu][TOPK]
     std::vector<float> v((size_t)NG * nc * TOPK); std::vector<int> ix((size_t)NG * nc * TOPK);
     for (int d = 0; d < NG; d++) {
@@ -735,6 +810,7 @@ void prefill_embd(int slot, const float* embd, int n, int p0) {
     for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); CK(cudaStreamSynchronize(g_S[d].st)); }
 }
 void prefill_topk(int slot, const int* toks, int n, int p0, float* vals_out, int* toks_out) {
+    g_hpre = n;
     ::prefill(g_h, g_S, toks, n, p0, slot);
     for (int d = 0; d < NG; d++) {
         CK(cudaSetDevice(d));
@@ -775,8 +851,9 @@ int main(int argc, char** argv) {
     const int n_ctx = getenv("CTX") ? atoi(getenv("CTX")) : 4096, nth = std::max(4u, std::thread::hardware_concurrency() / 2 - 2);
     Shard S[NG];
     for (int d = 0; d < NG; d++) {
-        S[d].dev = d; CK(cudaSetDevice(d)); CK(cudaDeviceEnablePeerAccess(1 - d, 0));
+        S[d].dev = d;
     }
+    p2p_setup(); for (int d = 0; d < NG; d++) g_peer_of[d] = &S[1 - d];
     if (!getenv("EMB_GPU")) {
         const auto& te = f.tensor("token_embd.weight");
         CK(cudaSetDevice(0));
@@ -880,6 +957,7 @@ int main(int argc, char** argv) {
         CK(cudaSetDevice(0)); CK(cudaGraphLaunch(ge, S[0].st)); CK(cudaStreamSynchronize(S[0].st));
         std::vector<float> lg(h.V);
         for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); CK(cudaMemcpy(lg.data() + (size_t)d * (h.V / NG), S[d].logits, (size_t)(h.V / NG) * 4, cudaMemcpyDeviceToHost)); }
+        if (getenv("DUMPLOG")) { FILE* df = fopen(getenv("DUMPLOG"), "wb"); fwrite(lg.data(), 4, lg.size(), df); fclose(df); }
         printf("prefill %d + decode 1 at pos %d: ", n - 1, n - 1); if (rl.size() == lg.size()) compare(lg); printf("\n");
         CK(cudaSetDevice(0)); cudaEventRecord(e0, S[0].st);
         for (int r = 0; r < 20; r++) CK(cudaGraphLaunch(ge, S[0].st));
@@ -985,6 +1063,7 @@ int main(int argc, char** argv) {
         for (int c = 0; c < nc; c++) {
             std::vector<float> lg(h.V);
             for (int d = 0; d < NG; d++) { CK(cudaSetDevice(d)); CK(cudaMemcpy(lg.data() + (size_t)d * (h.V / NG), S[d].logits + (size_t)c * (h.V / NG), (size_t)(h.V / NG) * 4, cudaMemcpyDeviceToHost)); }
+            if (getenv("DUMPLOG")) { std::string fn = std::string(getenv("DUMPLOG")) + ".dec" + std::to_string(nc) + "_" + std::to_string(c); FILE* df = fopen(fn.c_str(), "wb"); fwrite(lg.data(), 4, lg.size(), df); fclose(df); }
             if (rl.size() == lg.size()) { printf("[slot %d ", c); compare(lg); printf("] "); }
         }
         CK(cudaSetDevice(0));

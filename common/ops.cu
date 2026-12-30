@@ -498,7 +498,7 @@ namespace eng {
 // 1) k_qk_decode: per (head, slot) RMS norm + RoPE of q and k, k/v written to the slot's cache at its position
 __global__ void k_qk_decode(float* __restrict__ q, const float* __restrict__ kv, int nhq, int nhk, int qstride, int kvstride,
                             const float* __restrict__ wq, const float* __restrict__ wk, float eps, const int* __restrict__ tp,
-                            float base, int rope, __half** kcs, __half** vcs, int nslots) {
+                            float base, int rope, __half** kcs, __half** vcs, int nslots, __half** kcr, __half** vcr) {
     __shared__ float red[32], buf[128];
     const int h = blockIdx.x, c = blockIdx.y, d = threadIdx.x, pos = tp[2 * c + 1];
     const bool isq = h < nhq;
@@ -518,8 +518,9 @@ __global__ void k_qk_decode(float* __restrict__ q, const float* __restrict__ kv,
     else {
         const int kh = h - nhq;
         const size_t cb = ((size_t)(pos % nslots) * nhk + kh) * 128;
-        kcs[c][cb + d] = __float2half(o);
-        vcs[c][cb + d] = __float2half(kv[(size_t)c * kvstride + nhk * 128 + kh * 128 + d]);
+        const __half k16 = __float2half(o), v16 = __float2half(kv[(size_t)c * kvstride + nhk * 128 + kh * 128 + d]);
+        kcs[c][cb + d] = k16; vcs[c][cb + d] = v16;
+        if (kcr) { kcr[c][cb + d] = k16; vcr[c][cb + d] = v16; }
     }
 }
 
@@ -617,6 +618,7 @@ __global__ void __launch_bounds__(128) k_attn_combine(const float* __restrict__ 
 __global__ void k_attn_split2(const float* __restrict__ q, int qstride, __half** kcs, __half** vcs,
         int nhq, int nhk, const int* __restrict__ tp, int window, int nslots, float scale, int nsplit,
         float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc);
+__host__ __device__ int split_ranges(int pos) { return pos < 8192 ? 32 : pos < 65536 ? 128 : 256; }   // ranges of the global layers for a row at this position
 bool attn_fp16() { static const bool on = getenv("PE_ATTN_FP16") && atoi(getenv("PE_ATTN_FP16")) != 0; return on; }
 template <bool F16>
 __global__ void k_attn_split3(const float* __restrict__ q, int qstride, __half** kcs, __half** vcs,
@@ -624,8 +626,8 @@ __global__ void k_attn_split3(const float* __restrict__ q, int qstride, __half**
         float* __restrict__ pm, float* __restrict__ pl, float* __restrict__ pacc);
 void attention_split(float* q, const float* kv, const float* wq, const float* wk, int nhq, int nhk, float eps, const int* tp, float base,
                      bool rope, __half** kcs, __half** vcs, int nslots, int window, float scale, float* out, const float* g, ActIn& in,
-                     int nc, int nsplit, float* pm, float* pl, float* pacc, unsigned* counters, cudaStream_t st) {
-    k_qk_decode<<<dim3(nhq + nhk, nc), 128, 0, st>>>(q, kv, nhq, nhk, nhq * 128, 2 * nhk * 128, wq, wk, eps, tp, base, rope ? 1 : 0, kcs, vcs, nslots);
+                     int nc, int nsplit, float* pm, float* pl, float* pacc, unsigned* counters, cudaStream_t st, __half** kcr, __half** vcr) {
+    k_qk_decode<<<dim3(nhq + nhk, nc), 128, 0, st>>>(q, kv, nhq, nhk, nhq * 128, 2 * nhk * 128, wq, wk, eps, tp, base, rope ? 1 : 0, kcs, vcs, nslots, kcr, vcr); if (kcr) { kcs = kcr; vcs = vcr; }
     if (nhq / nhk != 16) throw std::runtime_error("attention_split: expects 16 query heads per KV head");
     static const bool v1 = getenv("SPLIT_V1") != nullptr;
     if (v1) k_attn_split<16><<<dim3(nhk * nsplit, nc), 256, 0, st>>>(q, nhq * 128, kcs, vcs, nhq, nhk, tp, window, nslots, scale, nsplit, pm, pl, pacc);
@@ -753,7 +755,8 @@ __global__ void __launch_bounds__(256) k_attn_split3(const float* __restrict__ q
     __shared__ float mrow[G], corr[G];
     const int kh = blockIdx.x / nsplit, sp = blockIdx.x % nsplit, c = blockIdx.y, tid = threadIdx.x;
     const int pos = tp[2 * c + 1], pb = window > 0 ? max(0, pos - window + 1) : 0, n = pos - pb + 1;
-    const int L = ((n + nsplit - 1) / nsplit + KCH - 1) / KCH * KCH;
+    // The number of ranges follows the row's own position, not the longest one of the step: the values of a row do not depend on the others. Ranges beyond it are empty and add exact zeros
+    const int ns = window > 0 ? nsplit : min(nsplit, split_ranges(pos)), L = ((n + ns - 1) / ns + KCH - 1) / KCH * KCH;
     const int s0 = pb + sp * L, s1 = min(pos, s0 + L - 1);
     const __half* kc = kcs[c]; const __half* vc = vcs[c];
     for (int i = tid; i < G * 64; i += 256) {

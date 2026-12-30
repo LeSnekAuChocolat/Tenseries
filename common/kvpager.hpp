@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <vector>
 namespace kvp {
@@ -35,6 +36,8 @@ struct Pager {
     std::vector<int> free_[2], unborn;                                                           // unborn: RAM pages without memory yet
     std::vector<std::vector<Page>> sp; std::vector<int> rank; std::vector<uint64_t> used; uint64_t tick = 0;
     std::vector<std::vector<unsigned char>> flags;                                               // flags[slot][page] = 1: in RAM
+    std::function<void()> on_release;                                                            // a RAM page was given back to the system: its address may get other memory later
+    std::function<void(int, int)> on_unmap;                                                      // (slot, page): a second view of the page must go too (kvstage.hpp)
     int ram_max = 0; double reserve = 6e9;
     std::unique_ptr<std::atomic<int>[]> n_v, n_r; std::atomic<int> ram_live{0}; std::atomic<int64_t> in_pages{0}, out_pages{0}, swap_us{0};
 
@@ -59,7 +62,7 @@ struct Pager {
         for (size_t k = 0; k < arr.size(); k++) { const auto pr = prop(arr[k].dev, t == 1); CUmemGenericAllocationHandle h; if (cuMemCreate(&h, gran, &pr, 0) != CUDA_SUCCESS) { undo(t, id); return false; }
             p.h.push_back(h); const CUdeviceptr a = home[t][k] + (size_t)id * gran; KVP_DK(cuMemMap(a, gran, 0, h, 0)); access(arr[k].dev, a, gran); }
         p.live = true; if (t) ram_live++; return true; }
-    void undo(int t, int id) { Phys& p = phys[t][id]; for (size_t k = 0; k < p.h.size(); k++) { KVP_DK(cuMemUnmap(home[t][k] + (size_t)id * gran, gran)); KVP_DK(cuMemRelease(p.h[k])); } p.h.clear(); if (p.live && t) ram_live--; p.live = false; }
+    void undo(int t, int id) { Phys& p = phys[t][id]; for (size_t k = 0; k < p.h.size(); k++) { KVP_DK(cuMemUnmap(home[t][k] + (size_t)id * gran, gran)); KVP_DK(cuMemRelease(p.h[k])); } p.h.clear(); if (p.live && t) { ram_live--; if (on_release) on_release(); } p.live = false; }
     // a RAM page; `spare`: the caller gives one back right away (exchange), so the extra page may be used
     int get_ram(bool spare) {
         int inuse = 0; for (auto& s : sp) for (auto& p : s) inuse += p.ram;
@@ -70,7 +73,7 @@ struct Pager {
     void put(const Page& p) { if (p.ram && free_[1].size() >= 4) { undo(1, p.id); unborn.push_back(p.id); } else free_[p.ram].push_back(p.id); }
     void count(int s) { int v = 0, r = 0; for (size_t i = 0; i < sp[s].size(); i++) { flags[s][i] = sp[s][i].ram; (sp[s][i].ram ? r : v)++; } n_v[s] = v; n_r[s] = r; }
     void map(int s, int i, const Page& p) { for (size_t k = 0; k < arr.size(); k++) { const CUdeviceptr a = arr[k].va[s] + (size_t)i * gran; KVP_DK(cuMemMap(a, gran, 0, phys[p.ram][p.id].h[k], 0)); access(arr[k].dev, a, gran); } }
-    void unmap(int s, int i) { for (auto& x : arr) KVP_DK(cuMemUnmap(x.va[s] + (size_t)i * gran, gran)); }
+    void unmap(int s, int i) { if (on_unmap) on_unmap(s, i); for (auto& x : arr) KVP_DK(cuMemUnmap(x.va[s] + (size_t)i * gran, gran)); }
     void sync() { int d0; KVP_CK(cudaGetDevice(&d0)); for (int d : devs) { KVP_CK(cudaSetDevice(d)); KVP_CK(cudaDeviceSynchronize()); } KVP_CK(cudaSetDevice(d0)); }
     void copy_home(const Page& to, const Page& from) { int d0; KVP_CK(cudaGetDevice(&d0));
         for (size_t k = 0; k < arr.size(); k++) { KVP_CK(cudaSetDevice(arr[k].dev)); KVP_CK(cudaMemcpyAsync((void*)(home[to.ram][k] + (size_t)to.id * gran), (void*)(home[from.ram][k] + (size_t)from.id * gran), gran, cudaMemcpyDefault, 0)); }

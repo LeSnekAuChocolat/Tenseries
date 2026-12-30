@@ -6,7 +6,8 @@
 - Proxies the OpenAI / Anthropic / llama-server endpoints to the engine deployment serving the requested model.
 - Keeps the last 100 requests (input, output, reasoning, timings) for the monitor page (/monitor).
 - Starts / stops the engine processes (one per deployment) on the cards the settings assign, each in a systemd scope
-  with MemoryMax (where a systemd user session exists), one at a time and only when enough RAM is left (PE_RAM_RESERVE_GB, default 6).
+  with MemoryMax (where a systemd user session exists), one at a time and only when the worst case of its RAM leaves PE_RAM_RESERVE_GB free (default: a quarter of the RAM, 3 to 6 GB; ramplan.py).
+  K/V in RAM is "auto" unless set: up to 8 GB, as much as still leaves reserve + 4 GB. A refused automatic start is tried again every minute.
 - Detects the GPUs (nvidia-smi) and recommends a backend per card from catalog.json.
 Stdlib only.
 """
@@ -30,6 +31,9 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ramplan  # noqa: E402
+
 with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "VERSION")) as _f:
     VERSION = _f.read().strip()
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -45,7 +49,22 @@ HOST = os.environ.get("PE_HOST", "127.0.0.1")
 SPEED_WINDOW_S = 10                              # monitor: speeds are averaged over this time
 PORT = int(os.environ.get("PE_PORT", "18100"))
 BACKEND_PORT0 = int(os.environ.get("PE_BACKEND_PORT0", "18101"))
-RAM_RESERVE_GB = float(os.environ.get("PE_RAM_RESERVE_GB", "6"))
+RAM_RESERVE_SET = os.environ.get("PE_RAM_RESERVE_GB", "").strip()   # set: used as it is; else a quarter of the RAM, 3 to 6 GB
+
+
+def reserve_gb():
+    try:
+        if RAM_RESERVE_SET:
+            return float(RAM_RESERVE_SET)
+    except ValueError:
+        pass
+    try:
+        with open("/proc/meminfo") as f:
+            total = int(f.readline().split()[1]) / 1048576
+    except (OSError, ValueError, IndexError):
+        return 6.0
+    return ramplan.default_reserve(total)
+RAM_RETRY_S = 60                                 # a refused automatic start is tried again after this
 MAX_RECORDS = 100
 CAPTURE_LIMIT = 256 * 1024
 STARTED = time.time()
@@ -123,8 +142,9 @@ _gpus_lock = threading.Lock()
 
 def _num(s):
     try:
-        return float(s)
-    except ValueError:
+        v = float(s)
+        return v if v == v and abs(v) != float("inf") else None   # nan / inf are no numbers here
+    except (TypeError, ValueError):
         return None
 
 
@@ -145,19 +165,96 @@ def query_gpus():
     return gpus
 
 
+def query_apps():
+    """Programs with memory on the cards: [{"pci", "pid", "name", "mb"}]; name is the program name only (no path, no arguments)."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-compute-apps=gpu_bus_id,pid,process_name,used_memory", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return None
+    apps = []
+    for line in out.strip().splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) < 4 or not p[1].isdigit():
+            continue
+        name = os.path.basename(p[2].split()[0]) if p[2] and not p[2].startswith("[") else ""
+        apps.append({"pci": p[0], "pid": int(p[1]), "name": name[:40], "mb": _num(p[3])})
+    return apps
+
+
+_apps = []
+
+
 def gpus_snapshot():
     with _gpus_lock:
         return copy.deepcopy(_gpus)
 
 
+def apps_snapshot():
+    with _gpus_lock:
+        return copy.deepcopy(_apps)
+
+
 def gpu_poller():
-    global _gpus
+    global _gpus, _apps
+    n = 0
     while True:
         g = query_gpus()
-        if g is not None:
-            with _gpus_lock:
+        a = query_apps() if n % 5 == 0 else None   # the process list every 10 s
+        with _gpus_lock:
+            if g is not None:
                 _gpus = g
+            if a is not None:
+                _apps = a
+        n += 1
         time.sleep(2)
+
+
+FOREIGN_MIN_MB = 600   # memory on a card without a running deployment that is worth a line
+
+
+def _own_pid(pid, own):
+    """True if pid is a deployment's engine (its pid or its process group: engines start in a session of their own)."""
+    if pid in own:
+        return True
+    try:
+        return os.getpgid(pid) in own
+    except OSError:
+        return False
+
+
+def foreign_use(g, apps, own, assigned):
+    """One calm line about memory on card g that no running deployment explains, or None."""
+    pci = (g.get("pci") or "").lower()
+    def same(a):   # nvidia-smi prints the bus id as 00000000:03:00.0 in both lists, but be lenient about the domain width
+        b = (a or "").lower()
+        return b == pci or b[-12:] == pci[-12:]
+    mine = [a for a in apps if same(a["pci"])]
+    other = [a for a in mine if not _own_pid(a["pid"], own)]
+    if other:
+        by = {}
+        for a in other:
+            k = a["name"] or "unknown program"
+            by[k] = by.get(k, 0) + (a["mb"] or 0)
+        parts = [f"{k}, {v / 1024:.1f} GB" if v else k for k, v in sorted(by.items(), key=lambda x: -x[1])]
+        return "used by another program (" + "; ".join(parts) + ")"
+    used = g.get("mem_used_mb")
+    if not assigned and not mine and isinstance(used, (int, float)) and used >= FOREIGN_MIN_MB:
+        return f"used by another program (name not visible, {used / 1024:.1f} GB)"
+    return None
+
+
+def installed_idle(cat, deps):
+    """Models whose files are on the drive, that a built backend can run, but that no deployment uses."""
+    used = {d.spec.get("model") for d in deps}
+    out = []
+    for m in cat["models"]:
+        if not m.get("available") or m["id"] in used:
+            continue
+        bs = [b for b in cat["backends"] if b.get("available") and m["id"] in b.get("models", [])]
+        if bs:
+            out.append({"id": m["id"], "name": m.get("name", m["id"]), "backends": [b["id"] for b in bs]})
+    return out
 
 
 def recommended_options(b, g):
@@ -253,6 +350,9 @@ def validate(cfg, cat, gpus):
     if not isinstance(deps, list):
         return ["deployments must be a list"]
     for d in deps:
+        if not isinstance(d, dict):
+            errors.append("every deployment must be an object")
+            continue
         did = str(d.get("id", "")).strip()
         if not did or not all(c.isalnum() or c in "-_." for c in did):
             errors.append(f"bad deployment id {did!r} (letters, digits, - _ .)")
@@ -284,6 +384,12 @@ def validate(cfg, cat, gpus):
                 if i in owner:
                     errors.append(f"{did}: GPU {i} is already used by {owner[i]}")
                 owner[i] = did
+        for p, lo in (("slots", 1), ("pool_tokens", 1), ("ctx_per_slot", 0)):   # ctx_per_slot 0 = the whole pool
+            if p in d and (not isinstance(d[p], int) or isinstance(d[p], bool) or d[p] < lo):
+                errors.append(f"{did}: {p} must be an integer of at least {lo}")
+        if not isinstance(d.get("options", {}), dict):
+            errors.append(f"{did}: options must be an object")
+            continue
         for p, (lo, hi) in b.get("limits", {}).items():
             v = d.get(p, b.get("defaults", {}).get(p))
             if not isinstance(v, int) or not lo <= v <= hi:
@@ -342,7 +448,197 @@ def mem_info():
         for line in f:
             k, rest = line.split(":", 1)
             v[k] = int(rest.split()[0]) / 1048576
-    return {"mem_total_gb": round(v["MemTotal"], 1), "mem_available_gb": round(v["MemAvailable"], 1)}
+    return {"mem_total_gb": round(v["MemTotal"], 1), "mem_available_gb": round(v["MemAvailable"], 1), "mem_free_gb": round(v["MemFree"], 1)}
+
+
+def scope_anon_gb(pid):
+    """Process memory of an engine's scope that Linux cannot give back (anon + unevictable + shmem of its cgroup), GB; None if unknown.
+    Pinned memory of cudaHostAlloc is charged as shmem. Memory the cgroup does not show makes the booking of the rest careful (too high)."""
+    try:
+        with open(f"/proc/{pid}/cgroup") as f:
+            cg = f.read().strip().split("::", 1)[1]
+        st = {}
+        with open(f"/sys/fs/cgroup{cg}/memory.stat") as f:
+            for line in f:
+                k, v = line.split()
+                st[k] = int(v)
+        return (st.get("anon", 0) + st.get("unevictable", 0) + st.get("shmem", 0)) / ramplan.GB
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+OLD_KV_DEFAULT = {"muse_sm61": "8", "muse_sm60": "8", "muse_tp": "8", "qwen4_sm61": "0"}   # PE_KV_RAM_GB defaults before "auto"
+NOTICES_PATH = os.path.join(CONF_DIR, "notices.json")
+
+
+def add_notice(nid, text):
+    """A note for the monitor page (closable there; kept in the config dir)."""
+    try:
+        try:
+            with open(NOTICES_PATH) as f:
+                cur = json.load(f)
+            cur = cur if isinstance(cur, list) else []
+        except (OSError, ValueError):
+            cur = []
+        if not any(isinstance(n, dict) and n.get("id") == nid for n in cur):
+            cur.append({"id": nid, "time": time.time(), "text": text})
+            tmp = NOTICES_PATH + ".tmp"
+            with open(tmp, "w") as f:
+                json.dump(cur, f, indent=1)
+            os.replace(tmp, NOTICES_PATH)
+    except OSError as ex:
+        log("notice not saved:", ex)
+
+
+def notices():
+    try:
+        with open(NOTICES_PATH) as f:
+            cur = json.load(f)
+        return [n for n in cur if isinstance(n, dict) and isinstance(n.get("id"), str) and isinstance(n.get("text"), str)] if isinstance(cur, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def migrate_kv_auto(cfg):
+    """Once per installation (marker file): K/V in RAM becomes "auto". A saved PE_KV_RAM_GB equal to the old default/recommended value was most
+    likely written by "Reset options to recommended", not chosen -> removed. Any other saved value stays and is only checked. A copy of
+    config.json is kept first. Qwen4 deployments whose context in RAM was off by default get a note on the monitor page. Never raises."""
+    mark = os.path.join(CONF_DIR, "kv-auto-migrated")
+    try:
+        if os.path.exists(mark):
+            return cfg
+        deps = cfg.get("deployments") if isinstance(cfg, dict) else None
+        changed, qwen_on = [], []
+        for d in deps if isinstance(deps, list) else []:
+            if not isinstance(d, dict):
+                continue
+            o = d.get("options")
+            o = o if isinstance(o, dict) else {}
+            be, did = d.get("backend"), str(d.get("id"))
+            old = OLD_KV_DEFAULT.get(be) if isinstance(be, str) else None
+            if old is None:
+                continue
+            saved = str(o["PE_KV_RAM_GB"]).strip() if "PE_KV_RAM_GB" in o else None
+            if saved == old:
+                del o["PE_KV_RAM_GB"]
+                changed.append(did)
+            if be == "qwen4_sm61" and saved in (None, "", "0"):
+                qwen_on.append(did)
+        if changed:
+            try:
+                if not os.path.exists(CONFIG_PATH + ".before-kv-auto"):   # never overwrite the first copy
+                    with open(CONFIG_PATH) as f, open(CONFIG_PATH + ".before-kv-auto", "w") as g:
+                        g.write(f.read())
+            except OSError as ex:
+                log("copy of config.json before the K/V change failed:", ex)
+            save_config(cfg)
+        how = ("To switch it off again: Settings, the deployment, the option 'RAM for the context of agents' (Muse: 'RAM for context that "
+               "does not fit') = 0, save and restart.")
+        if changed:
+            log(f"K/V in RAM is now 'auto' by default; the old default value saved for {', '.join(changed)} was removed (a value of your own stays; "
+                f"copy of the old settings: config.json.before-kv-auto). {how}")
+        if qwen_on:
+            t = (f"Context in RAM is now on for {', '.join(qwen_on)} (Qwen4): its old setting 0 meant off, the new default is automatic (up to 8 GB "
+                 f"if the RAM check allows it). A bit slower when used, no loss. {how}")
+            log(t)
+            add_notice("kv-auto-qwen4", t)
+        with open(mark, "w") as f:
+            f.write(time.ctime() + "\n")
+    except Exception as ex:   # noqa: BLE001 - an odd config.json must not end the control program here
+        log("K/V auto change skipped:", type(ex).__name__, ex)
+    return cfg
+
+
+def sum_others(exclude=None):
+    """GB that running or starting deployments (all but exclude) may still grow: their worst case minus what they hold now. -> (GB, names)"""
+    others, names = 0.0, []
+    for d in list(SUP.deps.values()):
+        if d.id == exclude or not d.proc or d.proc.poll() is not None:
+            continue
+        w = (d.ram or {}).get("worst_gb")
+        if w is None:
+            continue
+        cur = scope_anon_gb(d.proc.pid)
+        others += max(0.0, w - (cur if cur is not None else 0.0))
+        names.append(d.id)
+    return others, names
+
+
+def sum_pending(exclude=None, cat=None):
+    """Smallest worst case (K/V 0, video 1 GB) of the enabled deployments that wait to start (queued or waiting for RAM). It only shrinks the
+    auto values of the one that starts: every model first, then K/V and video share the rest. Never part of the verdict."""
+    if not cat:
+        return 0.0
+    with SUP.lock:
+        queued = set(SUP.start_queue)
+    pend = 0.0
+    for d in list(SUP.deps.values()):
+        if d.id == exclude or (d.proc and d.proc.poll() is None) or not d.spec.get("enabled", True) or not (d.id in queued or d.ram_wait):
+            continue
+        b = next((x for x in cat["backends"] if x["id"] == d.spec.get("backend")), None)
+        m = next((x for x in cat["models"] if x["id"] == d.spec.get("model")), None)
+        if b and m:
+            pend += ramplan.base_gb(d.spec, b, m, card_of(d.spec))
+    return pend
+
+
+def plan_draft(draft):
+    """Settings page: verdict of each deployment of a (validated) draft, as the real starts would decide in the order of the draft: a running
+    one as if restarted, earlier ones that do not run count as started, later enabled ones that do not run only shrink the auto values."""
+    out, extra = [], 0.0
+
+    def runs(x):
+        dd = SUP.deps.get(x["id"])
+        return bool(dd and dd.proc and dd.proc.poll() is None)
+
+    def base_of(x):
+        b = next((y for y in SUP.cat["backends"] if y["id"] == x.get("backend")), None)
+        m = next((y for y in SUP.cat["models"] if y["id"] == x.get("model")), None)
+        return ramplan.base_gb(x, b, m, card_of(x)) if b and m else 0.0
+    for i, d in enumerate(draft):
+        running = runs(d)
+        later = sum(base_of(x) for x in draft[i + 1:] if x.get("enabled", True) and not runs(x))
+        r = ram_plan(d, SUP.cat, exclude=d["id"], extra=extra, restart=running, pending=False, pending_gb=later)
+        out.append({"id": d["id"], **r})
+        if d.get("enabled", True) and not running and r.get("worst_gb") is not None and r["verdict"] != "refused":
+            extra += r["worst_gb"]
+    return out
+
+
+def own_gb(did):
+    """Memory a running deployment holds now (counted back when it is judged as if restarted)."""
+    d = SUP.deps.get(did)
+    if not d or not d.proc or d.proc.poll() is not None:
+        return 0.0
+    return scope_anon_gb(d.proc.pid) or 0.0
+
+
+def card_of(spec):
+    """Total MB of the smallest card of the deployment, None if nvidia-smi gave no number."""
+    try:
+        g = {x["index"]: x for x in gpus_snapshot() or []}
+        mb = [g[i].get("mem_total_mb") for i in spec.get("gpus") or [] if i in g]
+        return min(mb) if mb and len(mb) == len(spec.get("gpus") or []) and all(isinstance(x, (int, float)) for x in mb) else None
+    except Exception:   # noqa: BLE001
+        return None
+
+
+def ram_plan(spec, cat, exclude=None, extra=0.0, restart=False, pending=True, pending_gb=0.0):
+    """Verdict for starting spec now (sum_others books the others). restart: the deployment exclude runs now and is judged as if restarted,
+    with what it holds counted back. Never raises."""
+    try:
+        b = next((x for x in cat["backends"] if x["id"] == spec.get("backend")), None)
+        m = next((x for x in cat["models"] if x["id"] == spec.get("model")), None)
+        if not b or not m:
+            return {"verdict": "refused", "message": "unknown backend or model", "notes": [], "parts": {}, "kv_gb": 0, "kv_mode": "none", "kv_text": None, "worst_gb": None}
+        run, names = sum_others(exclude)
+        others, card = run + extra - (own_gb(exclude) if restart else 0.0), card_of(spec)
+        r = ramplan.plan(spec, b, m, mem_info(), others, reserve_gb(), card, pending_gb=(sum_pending(exclude, cat) if pending else 0.0) + pending_gb, users=", ".join(names))
+        if card is None:
+            r["notes"] = r.get("notes", []) + ["no card memory from nvidia-smi"]
+        return r
+    except Exception as ex:   # noqa: BLE001
+        return {"verdict": "refused", "message": f"not started: RAM check failed ({type(ex).__name__})", "notes": [], "parts": {}, "kv_gb": 0, "kv_mode": "none", "kv_text": None, "worst_gb": None}
 
 
 # ---------------------------------------------------------------- deployments (engine processes)
@@ -381,6 +677,9 @@ class Deployment:
         self.samples = collections.deque()       # (time, engine work counters) of the last SPEED_WINDOW_S
         self.speed = {}
         self.swap = {}
+        self.ram = None                          # RAM plan of the running process (ramplan.plan at its start)
+        self.ram_wait = None                     # refused automatic start: (next try time, message)
+        self.stop_gen = 0                        # +1 on every stop: starts asked for before it are dropped
 
     def measure(self):
         """Speeds over the last SPEED_WINDOW_S: tokens divided by the time the card worked on them (idle time does not count).
@@ -420,7 +719,8 @@ class Deployment:
                 "active": h.get("active"), "queued_prompts": h.get("queued_prompts") or [], "speed": dict(self.speed),
                 "memory": {**h["memory"], "recent": {"seconds": SPEED_WINDOW_S, **self.swap}} if h.get("memory") else None,
                 "inflight": self.inflight, "started_at": self.started_at, "ready_s": self.ready_s,
-                "last_error": self.last_error, "options": self.spec.get("options", {}), "log_tail": list(self.log)[-40:]}
+                "last_error": self.last_error, "options": self.spec.get("options", {}), "log_tail": list(self.log)[-40:],
+                "ram": self.ram, "ram_wait": self.ram_wait[1] if self.ram_wait else None}
 
     def argv_env(self, cat):
         b = next(x for x in cat["backends"] if x["id"] == self.spec["backend"])
@@ -456,10 +756,60 @@ class Deployment:
         if main is not None:
             env["PE_CPU_MAIN"], env["PE_CPU_REST"] = str(main), rest
         if not scopes_work():
-            return argv, env, m.get("ram_gb", 16)
+            return argv, env
         scope = ["systemd-run", "--user", "--scope", "-q", "-p", f"MemoryMax={b.get('memory_max', '30G')}",
                  "--unit", f"tenseries-{self.id}-{int(time.time())}"]
-        return scope + argv, env, m.get("ram_gb", 16)
+        return scope + argv, env
+
+    def start(self, cat, manual=True, gen=None):
+        """manual: refused at once with the message (an automatic retry that was already running goes on); automatic: refused -> tried again
+        by the supervisor every RAM_RETRY_S. gen: the stop generation when the start was asked for; a stop since then wins. -> True if started."""
+        with self.lock:
+            if self.proc and self.proc.poll() is None:
+                return True
+            if gen is not None and gen != self.stop_gen:
+                return False                     # stop was pressed after this start was asked for
+            if not self.spec.get("enabled", True) and not manual:
+                self.ram_wait = None
+                return False
+            argv, env = self.argv_env(cat)
+            r = ram_plan(self.spec, cat, exclude=self.id)
+            if r["verdict"] == "refused":
+                if manual and not self.ram_wait:
+                    self.state, self.last_error = "error", r["message"]
+                    log(f"{self.id}: {r['message']}")
+                elif manual:                     # it was waiting for RAM already: keep trying, and say so
+                    self.state, self.last_error = "waiting", r["message"] + f"; still trying again by itself every {RAM_RETRY_S} s"
+                    self.ram_wait = (time.time() + RAM_RETRY_S, self.last_error)
+                    log(f"{self.id}: {self.last_error}")
+                else:
+                    first = self.ram_wait is None
+                    self.state, self.last_error = "waiting", r["message"] + f"; trying again every {RAM_RETRY_S} s"
+                    self.ram_wait = (time.time() + RAM_RETRY_S, self.last_error)
+                    if first:
+                        log(f"{self.id}: {self.last_error}")
+                return False
+            if self.ram_wait:
+                log(f"{self.id}: enough RAM now, starting")
+            self.ram_wait = None
+            if r.get("kv_mode") == "auto":
+                env["PE_KV_RAM_GB"] = f"{r['kv_gb']:g}"
+            if r.get("video_mode") == "auto":
+                env["PE_VIDEO_MAX_MB"] = str(int(r["video_gb"] * 1024))
+            # the engines' own RAM floors follow the reserve of this check (a value from the catalog or the options stays):
+            # PE_RAM_KEEP_GB: Muse layers in RAM (tiermem, whole 10^9 bytes) and K/V pages in RAM (kvpager); PE_SNAP_RAM_LEFT_MB: restore
+            # points (common/server.cpp, MiB); PE_FREE_MB: NemoChonk start (MiB). Without the control program the engines keep their 6 GB.
+            res = reserve_gb()
+            for k, v in (("PE_RAM_KEEP_GB", str(max(1, int(res * ramplan.GB / 1e9)))), ("PE_SNAP_RAM_LEFT_MB", str(int(res * 1024))), ("PE_FREE_MB", str(int(res * 1024)))):
+                env.setdefault(k, v)
+            if r.get("worst_gb") is not None and "-p" in argv:     # without a scope there is no limit to set
+                i = argv.index("-p")
+                argv[i + 1] = f"MemoryMax={r['memory_max']}"
+            self.ram = r
+            log(f"{self.id}: RAM {r['message']}" + (f"; K/V in RAM {r['kv_text']}" if r.get("kv_text") else "") + (f"; video frames {r['video_text']}" if r.get("video_text") else "")
+                + (f"; notes: {'; '.join(r['notes'])}" if r.get("notes") else "")
+                + (f"; MemoryMax {argv[argv.index('-p') + 1].split('=', 1)[1]}" if "-p" in argv else "; no memory limit"))
+            return self._launch(argv, env)
 
     def pick_helpers(self):
         """Cards an engine with "helpers" may also use: sm_60 or sm_61, not its own, at least HELPER_MIN_FREE_MB free, and every
@@ -484,15 +834,8 @@ class Deployment:
             logf.flush()
         logf.close()
 
-    def start(self, cat):
-        with self.lock:
-            if self.proc and self.proc.poll() is None:
-                return
-            argv, env, ram_gb = self.argv_env(cat)
-            avail = mem_info()["mem_available_gb"]
-            if avail - ram_gb < RAM_RESERVE_GB:
-                self.state, self.last_error = "error", f"not started: {avail:.1f} GB RAM available, needs {ram_gb} + {RAM_RESERVE_GB:g} reserve"
-                return
+    def _launch(self, argv, env):
+        if True:   # called with self.lock held
             exe = argv.index("--unit") + 2 if "--unit" in argv else 0
             os.makedirs(LOG_DIR, exist_ok=True)
             logf = open(os.path.join(LOG_DIR, f"{self.id}.log"), "a")
@@ -510,6 +853,7 @@ class Deployment:
                 f.write(f"{self.proc.pid} {argv[exe]}\n")
             self.state, self.started_at = "starting", time.time()
             log(f"{self.id}: started pid {self.proc.pid} on GPU {self.spec['gpus']} port {self.port}")
+            return True
 
     def pidfile(self):
         return os.path.join(CONF_DIR, "run", f"{self.id}.pid")
@@ -600,6 +944,8 @@ class Supervisor:
         self.deps: dict[str, Deployment] = {}
         self.ports = itertools.count(BACKEND_PORT0)
         self.start_queue = collections.deque()
+        self.manual = set()                      # queued starts asked for by a person (refused at once instead of retried)
+        self.req_gen = {}                        # deployment -> its stop generation when the start was asked for
         self.wake = threading.Event()
         self.config = None
 
@@ -611,7 +957,13 @@ class Supervisor:
         else:
             cfg = default_config(self.cat, gpus_snapshot())
             save_config(cfg)
+            try:                                 # a new installation starts with "auto": nothing to change, no note
+                with open(os.path.join(CONF_DIR, "kv-auto-migrated"), "w") as f:
+                    f.write(time.ctime() + " (new installation)\n")
+            except OSError:
+                pass
             log("no config yet: wrote the recommended one to", CONFIG_PATH)
+        cfg = migrate_kv_auto(cfg)
         self.apply(cfg, restart=False)
         for pf in glob.glob(os.path.join(CONF_DIR, "run", "*.pid")):
             Deployment.reap_stale(pf)
@@ -619,7 +971,7 @@ class Supervisor:
         if os.environ.get("PE_AUTOSTART", "1") == "1":
             for d in self.config["deployments"]:
                 if d.get("enabled", True):
-                    self.request_start(d["id"])
+                    self.request_start(d["id"], manual=False)
 
     def apply(self, cfg, restart):
         """Install a validated config. Changed deployments are only marked; restart=True restarts them now."""
@@ -659,29 +1011,58 @@ class Supervisor:
                 self.request_restart(did)
             return changed
 
-    def request_start(self, did):
+    def request_start(self, did, manual=True, gen=None):
+        """gen: the stop generation the start belongs to (a restart passes the one from before its own stop); default: now."""
         with self.lock:
+            dep = self.deps.get(did)
+            if dep is not None:
+                g = dep.stop_gen if gen is None else gen
+                if did in self.start_queue and did in self.req_gen:
+                    g = max(g, self.req_gen[did])   # two restarts in a row: the later generation counts, whichever finishes last
+                self.req_gen[did] = g
+            if manual:
+                self.manual.add(did)
             if did not in self.start_queue:
                 self.start_queue.append(did)
         self.wake.set()
 
-    def request_restart(self, did):
+    def request_restart(self, did, manual=True):
         dep = self.deps[did]
-        threading.Thread(target=self._restart, args=(dep,), daemon=True).start()
+        g0 = dep.stop_gen                        # a stop pressed from now on (even during the RAM check) cancels this restart
+        threading.Thread(target=self._restart, args=(dep, manual, g0), daemon=True).start()
 
-    def _restart(self, dep):
+    def _restart(self, dep, manual=True, g0=None):
+        g0 = dep.stop_gen if g0 is None else g0
+        new = dep.pending_spec or dep.spec
+        if dep.proc and dep.proc.poll() is None and new.get("enabled", True):
+            r = ram_plan(new, load_catalog(), exclude=dep.id, restart=True)   # check BEFORE stopping, with its own memory counted back
+            if r["verdict"] == "refused":
+                dep.last_error = "restart refused, the running engine goes on: " + r["message"].removeprefix("not started: ")
+                log(f"{dep.id}: {dep.last_error}")
+                return
+        with dep.lock:
+            if dep.stop_gen != g0:
+                return                           # stop was pressed after the restart was asked for: stop wins
+            dep.stop_gen += 1                    # invalidates older queued starts; a stop pressed from here on raises it again
+            gen = dep.stop_gen
         dep.stop()
         if dep.pending_spec:
             dep.spec, dep.pending_spec = dep.pending_spec, None
         if dep.spec.get("enabled", True):
-            self.request_start(dep.id)
+            self.request_start(dep.id, manual, gen=gen)
 
     def stop(self, did):
         dep = self.deps[did]
         with self.lock:
             if did in self.start_queue:
                 self.start_queue.remove(did)
+            self.manual.discard(did)
+        with dep.lock:                           # a start check running now finishes first; then it is undone: stop always wins
+            dep.stop_gen += 1
+            dep.ram_wait = None
         dep.stop()
+        with dep.lock:
+            dep.ram_wait = None
         if getattr(dep, "pending_spec", None):
             dep.spec, dep.pending_spec = dep.pending_spec, None
 
@@ -690,6 +1071,7 @@ class Supervisor:
         while True:
             for dep in list(self.deps.values()):
                 dep.poll()
+                self.retry_tick(dep)
             starting = any(d.state == "starting" for d in self.deps.values())
             if not starting and self.start_queue:
                 with self.lock:
@@ -709,9 +1091,25 @@ class Supervisor:
                             self.start_queue.append(did)
                     else:
                         self.cat = load_catalog()
-                        dep.start(self.cat)
+                        with self.lock:
+                            manual = did in self.manual
+                            self.manual.discard(did)
+                            gen = self.req_gen.pop(did, None)
+                        dep.start(self.cat, manual=manual, gen=gen)
             self.wake.wait(1.0)
             self.wake.clear()
+
+    def retry_tick(self, dep):
+        """A deployment waiting for RAM: try again when its time has come; disabled meanwhile: no more tries."""
+        with dep.lock:
+            if dep.ram_wait and not dep.spec.get("enabled", True):
+                dep.ram_wait = None
+                if dep.state == "waiting":
+                    dep.state, dep.last_error = "stopped", None
+                return
+            due = dep.ram_wait and time.time() >= dep.ram_wait[0]
+        if due and dep.id not in self.start_queue:
+            self.request_start(dep.id, manual=False)
 
     def shutdown(self):
         ts = [threading.Thread(target=d.stop, kwargs={"timeout": 20}) for d in self.deps.values()]
@@ -1031,6 +1429,26 @@ class Handler(BaseHTTPRequestHandler):
             changed = SUP.apply(cfg, restart=bool(json.loads(self.headers.get("X-Apply", "false"))))
             log("settings saved; needs restart:", changed)
             return self.send(200, {"ok": True, "errors": [], "restart": changed})
+        if path == "/api/ramplan":
+            # settings page, before saving: worst case and verdict of each deployment in the draft. A running one is judged as if
+            # restarted (its own memory counted back); one that does not run books its worst case for the ones after it (as if all start).
+            try:
+                draft = json.loads(self.body() or b"{}")
+                draft = draft.get("deployments") if isinstance(draft, dict) else None
+                if not isinstance(draft, list) or not all(isinstance(d, dict) for d in draft):
+                    return self.error(400, "deployments must be a list of objects")
+                for d in draft:
+                    if not isinstance(d.get("options", {}), dict):
+                        return self.error(400, "options must be an object")
+                    d["options"] = {str(k): ("" if v is None else "1" if v is True else "0" if v is False else str(v)) for k, v in (d.get("options") or {}).items()}
+                SUP.cat = load_catalog()
+                errors = validate({"deployments": draft}, SUP.cat, gpus_snapshot())
+                if errors:
+                    return self.send(400, {"ok": False, "errors": errors})
+                out = plan_draft(draft)
+                return self.send(200, {"plans": out, "reserve_gb": reserve_gb(), "host": mem_info()})
+            except Exception as ex:   # noqa: BLE001 - bad input must never end the control program
+                return self.error(400, f"cannot check this draft ({type(ex).__name__})")
         if path.startswith("/api/deployments/"):
             self.body()
             parts = path.split("/")
@@ -1038,6 +1456,19 @@ class Handler(BaseHTTPRequestHandler):
                 return self.error(404, "unknown deployment or action")
             did, act = parts[3], parts[4]
             if act == "start":
+                dep = SUP.deps[did]
+                if not (dep.proc and dep.proc.poll() is None):
+                    r = ram_plan(dep.spec, SUP.cat, exclude=did)
+                    if r["verdict"] == "refused":     # a person asked: refuse at once, with the numbers
+                        with dep.lock:
+                            if dep.ram_wait:             # it was waiting for RAM already: the automatic retry goes on
+                                msg = r["message"] + f"; still trying again by itself every {RAM_RETRY_S} s"
+                                dep.state, dep.last_error, dep.ram_wait = "waiting", msg, (time.time() + RAM_RETRY_S, msg)
+                            else:
+                                msg = r["message"]
+                                dep.state, dep.last_error = "error", msg
+                        log(f"{did}: {msg}")
+                        return self.send(409, {"ok": False, "error": msg, "ram": r})
                 SUP.request_start(did)
             elif act == "stop":
                 threading.Thread(target=SUP.stop, args=(did,), daemon=True).start()
@@ -1227,15 +1658,19 @@ class Handler(BaseHTTPRequestHandler):
 def status():
     deps = [d.describe(SUP.cat) for d in SUP.deps.values()]
     g = gpus_snapshot()
+    apps = apps_snapshot()
+    own = {d.proc.pid for d in SUP.deps.values() if d.proc and d.proc.poll() is None}
     for x in g:
         x["assigned_to"] = next((d["id"] for d in deps if x["index"] in d["gpus"] and d["state"] in ("starting", "ready", "stopping")), None)
+        x["foreign"] = foreign_use(x, apps, own, x["assigned_to"] is not None)
     return {"version": VERSION, "uptime_s": round(time.time() - STARTED), "activity": {"in_flight": sum(d.inflight for d in SUP.deps.values())},
-            "deployments": deps, "gpus": g, "host": mem_info(), "model": ", ".join(d["model_name"] for d in deps if d["state"] == "ready")}
+            "deployments": deps, "gpus": g, "host": mem_info(), "notices": notices(), "installed_idle": installed_idle(SUP.cat, list(SUP.deps.values())), "model": ", ".join(d["model_name"] for d in deps if d["state"] == "ready")}
 
 
 def main():
-    global _gpus
+    global _gpus, _apps
     _gpus = query_gpus() or []
+    _apps = query_apps() or []
     threading.Thread(target=gpu_poller, daemon=True).start()
     SUP.load()
     threading.Thread(target=SUP.run, daemon=True).start()

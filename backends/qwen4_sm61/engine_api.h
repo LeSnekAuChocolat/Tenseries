@@ -29,7 +29,8 @@ void prefill_topk(int slot, const int* toks, int n, int p0, float* vals_out, int
 void decode_topk(int nc, const int* slots, const int* toks, const int* pos, float* vals_out, int* toks_out);   // nc = 1..4 distinct slots
 // Guessed tokens (drafts), optional. dir: folder of a trained head (head.safetensors, successors.bin, fallback.bin), nullptr: only the caller's own guesses; rank 0: from the file's size
 bool draft_init(const char* dir, int rank); bool draft_head(); int draft_max();   // draft_max: guesses per step
-int draft_next(int row, int x1, float* margin);         // the head's guess for the token after x1, which was chosen from this row of the last decode_drafts / prefill_topk; margin = how sure
+int draft_next(int row, int x1, float* margin, const int* more = nullptr, int n_more = 0);   // more: further candidates from the text (guess.hpp, ContextList)
+         // the head's guess for the token after x1, which was chosen from this row of the last decode_drafts / prefill_topk; margin = how sure
 // one token for each of nP slots and nD <= 3 guesses, guess k follows the token of row par[k]; nP + nD <= 4, kv_ensure(slot, pos + 1 + guesses of the slot). Rows of the result: nP tokens, then nD guesses
 void decode_drafts(int nP, const int* slots, const int* toks, const int* pos, int nD, const int* par, const int* guess, float* vals_out, int* toks_out);
 // par[k]: row before guess k: a slot (< nP) or an earlier guess of the same slot (nP + j, j < k); guesses sorted by depth. Settle a chain in its order; after a wrong one all later ones are wrong too

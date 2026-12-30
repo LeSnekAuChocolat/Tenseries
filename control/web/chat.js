@@ -40,13 +40,19 @@
     }
   }
 
+  // ---- following the end: a view follows new text while it is at its end; a person who scrolls up stays where they are
+  const atEnd = e => e.scrollHeight - e.scrollTop - e.clientHeight < 40;
+  const follow = e => { e._stick = atEnd(e); e.addEventListener("scroll", () => { e._stick = atEnd(e); }); return e; };   // growing text fires no scroll event
+  const keep = e => { if (e && e._stick !== false) e.scrollTop = e.scrollHeight; };
+  follow(box);
+
   // ---- rendering
   function bubble(role) {
     const body = el("div", {class: "chat-text"});
     const node = el("div", {class: `chat-msg ${role}`}, el("div", {class: "chat-role small", text: role === "user" ? "You" : "Model"}), body);
     box.append(node);
     if (box.querySelector(".chat-empty")) box.querySelector(".chat-empty").remove();
-    box.scrollTop = box.scrollHeight;
+    box.scrollTop = box.scrollHeight; box._stick = true;   // a new message: back to the end
     return {node, body};
   }
   function emptyState() {
@@ -62,7 +68,8 @@
     S.history.push({role: "user", content: msg});
     bubble("user").body.textContent = msg;
     const out = bubble("assistant");
-    const think = el("details", {class: "chat-think", hidden: true}, el("summary", {text: "Thinking"}), el("div", {class: "chat-think-text"}));
+    const think = el("details", {class: "chat-think", hidden: true}, el("summary", {text: "Thinking"}), follow(el("div", {class: "chat-think-text"})));
+    const thinkText = think.querySelector(".chat-think-text");
     out.node.insertBefore(think, out.body);
     const meta = el("div", {class: "chat-meta small"});
     out.node.append(meta);
@@ -97,10 +104,10 @@
         const d = c.delta || {};
         const r = d.reasoning_content || d.reasoning || "", t = d.content || "";
         if ((r || t) && !tFirst) { tFirst = performance.now(); setNote(`${m.name} is answering…`); }
-        if (r) { reasoning += r; think.hidden = false; think.querySelector(".chat-think-text").textContent = reasoning; if (!answer) think.open = true; }
+        if (r) { reasoning += r; think.hidden = false; thinkText.textContent = reasoning; keep(thinkText); if (!answer) think.open = true; }
         if (t) { if (!answer && think.open) think.open = false; answer += t; out.body.textContent = answer; }
         if (c.finish_reason) finish = c.finish_reason;
-        if (box.scrollHeight - box.scrollTop - box.clientHeight < 120) box.scrollTop = box.scrollHeight;
+        keep(box);
       };
       for (;;) {
         const {value, done} = await reader.read();
@@ -135,6 +142,7 @@
     fill(meta, failed && failed !== "stopped" ? tag("bad", "error") : failed === "stopped" ? tag("warn", "stopped") : tag("ok", "done"), " ", parts.join(" · "));
     if (failed && failed !== "stopped") { out.node.classList.add("failed"); setNote(failed, "bad"); note.dataset.keep = "1"; }
     else setNote("");
+    keep(box);   // the line with tokens and speed, or the folded thinking part, changed the height once more
     S.busy = false; S.ctrl = null;
     updateButtons();
     input.focus();

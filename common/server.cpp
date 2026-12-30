@@ -18,6 +18,7 @@
 #include "engine_api.h"
 #include "cpu.h"
 #include "live.h"
+#include "chat_tokens.h"
 #include "server-common.h"
 #include "server-task.h"
 #include "server-chat.h"
@@ -125,9 +126,9 @@ struct Point { int pos = 0, lo = 0; void* d = nullptr; int64_t used = 0; ~Point(
 static ReadStat g_read;
 static const bool g_lookstat = getenv("PE_LOOKUP_STAT") && atoi(getenv("PE_LOOKUP_STAT"));   // count what lookup drafts would bring (lookup.h)
 static const bool g_drafts = getenv("PE_DRAFT") && atoi(getenv("PE_DRAFT"));   // guessed tokens (guess.h)
+static bool g_head = false;       // trained head loaded (PE_DRAFT_DIR)
 static int64_t g_guess_us = 0;   // time spent on finding guesses, counted as writing time
 template <class F> static void guessing(F f) { if (!g_drafts) return; const int64_t t = ggml_time_us(); f(); g_guess_us += ggml_time_us() - t; }
-enum { GUESS_FROM = 256 };   // below this position the engines use the attention kernel that cannot take two rows of one conversation in a step
 struct Slot {
     std::shared_ptr<LookupStat> look;
     Guess guess;
@@ -161,7 +162,8 @@ static void finish(Slot& s, bool limit) {
     if (s.look && s.look->tokens) { auto& l = *s.look; std::string o; for (int c = 0; c < 6; c++) o += " " + std::to_string(l.right[c]) + "/" + std::to_string(l.n[c]);
         fprintf(stderr, "lookup: %ld tokens; right/seen by match length none, 3, 4-5, 6-8, 9-19, 20+:%s; steps with 1, 2, 3, 4 columns: %ld %ld %ld %ld\n", l.tokens, o.c_str(), l.steps[1], l.steps[2], l.steps[3], l.steps[4]); }
     s.look.reset();
-    if (g_drafts && s.gen) fprintf(stderr, "guesses: %ld tokens, %ld guesses checked, %ld right\n", s.guess.tokens, s.guess.used, s.guess.right);
+    if (g_drafts && s.gen) { const double* c = row_costs(); fprintf(stderr, "guesses: %ld tokens, %ld guesses checked, %ld right; step %.1f ms, times by rows 1 %.3f %.3f %.3f %.3f %.3f\n", s.guess.tokens, s.guess.used, s.guess.right, g_cost.lv * c[0], c[1] / c[0], c[2] / c[0], c[3] / c[0], c[4] / c[0], c[5] / c[0]); }
+    if (g_head && s.gen) { fprintf(stderr, "head bands:"); for (auto& b : s.guess.band) fprintf(stderr, " %ld/%ld/%ld/%ld", b[0], b[1], b[2], b[3]); fprintf(stderr, "\n"); }
     std::lock_guard<std::mutex> lk(g_slots_mu);
     s.r.reset(); s.gen = false; s.last_use = ggml_time_us();
 }
@@ -263,11 +265,11 @@ static bool ensure_kv(std::vector<Slot>& slots, int c, int ntok, int keep = -1) 
 }
 
 static void scheduler() {
-    const int S = pe::max_slots(), PB = pe::prefill_batch(), NCTX = pe::n_ctx(), NK = pe::topk_count(), E = pe::n_embd();
+    const int S = pe::max_slots(), PB = pe::prefill_batch(), NCTX = pe::n_ctx(), NK = pe::topk_count(), E = pe::n_embd(), R = std::max(S, rows_max());   // R: rows a step can have
     std::vector<Slot> slots(S);
     for (auto& s : slots) s.cache = server_tokens(llama_tokens{}, g_mctx != nullptr);
     { std::lock_guard<std::mutex> lk(g_slots_mu); g_slots = &slots; }
-    std::vector<float> cv((size_t)S * NK); std::vector<int> ct((size_t)S * NK);
+    std::vector<float> cv((size_t)R * NK); std::vector<int> ct((size_t)R * NK);
     int rr = 0; point_reserve();
     // while a prompt is being processed and other slots are generating, the generating slots get this share of the
     // time (decode steps between prefill batches; env PE_DECODE_SHARE, 0 = one decode step per prefill batch)
@@ -401,7 +403,7 @@ static void scheduler() {
                 s.last = sample_gs(s.gs, cv.data(), ct.data(), NK, c);
                 common_sampler_accept(s.gs, s.last, true);
                 push_tok(s, s.last);
-                guessing([&] { s.guess.start(P, n); s.guess.seen(s.last); });
+                guessing([&] { s.guess.start(P, n); s.guess.seen(s.last); if (g_head) s.guess.head(0, s.last, 1); });
             }
             break;
         }
@@ -421,16 +423,16 @@ static void scheduler() {
         const int nc = (int)cols.size();
         if (pe::kv_balance) pe::kv_balance();
         const int64_t td0 = ggml_time_us();
-        int nd = 0, dt[3], own[3];                                    // guesses worth checking: row nc + k holds guess k of agent own[k]
-        if (g_drafts && nc < S && *std::max_element(pos.begin(), pos.end()) >= GUESS_FROM) {
-            const Guess* gs[4]; int room[4]; const int last = guess_border(*std::max_element(pos.begin(), pos.end()));
-            for (int i = 0; i < nc; i++) { Slot& s = slots[cols[i]]; gs[i] = &s.guess; const int np = s.r->params.n_predict; room[i] = std::min(np >= 0 ? np - (int)s.r->toks.size() - 1 : 3, NCTX - 3 - pos[i]); room[i] = std::min(room[i], last - pos[i]); }
-            nd = plan_guesses(nc, std::min(S, 4), gs, room, [&](int i, int k) { return pe::kv_ensure(cols[i], pos[i] + 1 + k); }, dt, own);
+        int nd = 0, dt[MAXROW], own[MAXROW];                                    // guesses worth checking: row nc + k holds guess k of agent own[k]
+        if (g_drafts && nc < rows_max() && nc <= 4) {
+            const Guess* gs[4]; int room[4];
+            for (int i = 0; i < nc; i++) { Slot& s = slots[cols[i]]; gs[i] = &s.guess; const int np = s.r->params.n_predict; room[i] = std::min(np >= 0 ? np - (int)s.r->toks.size() - 1 : 3, NCTX - 3 - pos[i]); }
+            nd = plan_guesses(nc, rows_max(), gs, room, [&](int i, int k) { return pe::kv_ensure(cols[i], pos[i] + 1 + k); }, dt, own);
             int at[4] = {}; for (int k = 0; k < nd; k++) { const int i = own[k]; cols.push_back(cols[i]); toks.push_back(dt[k]); pos.push_back(pos[i] + ++at[i]); }
             for (int i = 0; i < nc; i++) { Slot& s = slots[cols[i]]; s.ring_lo = std::max(s.ring_lo, pos[i] + 1 + at[i] - pe::swa_ring()); }   // a wrong guess, too, has taken the place of an old position in the sliding-window rings
         }
         pe::decode_topk(nc + nd, cols.data(), toks.data(), pos.data(), cv.data(), ct.data());
-        const int64_t td1 = ggml_time_us(); int nright = 0;
+        const int64_t td1 = ggml_time_us(); int nright = 0; if (g_drafts && !(pe::step_built && pe::step_built())) g_cost.add(nc + nd, (td1 - td0) / 1e3);
         if (credit_ms > 0) credit_ms -= (td1 - td0) / 1000.0;
         auto take = [&](Slot& s, int row) {                           // s.last is in the cache now; choose the token after it
             { std::lock_guard<std::mutex> lk(g_slots_mu); s.cache.push_back(s.last); }
@@ -439,13 +441,14 @@ static void scheduler() {
             push_tok(s, s.last);
         };
         for (int i = 0; i < nc; i++) {
-            Slot& s = slots[cols[i]]; take(s, i); bool run = true;
+            Slot& s = slots[cols[i]]; take(s, i); bool run = true; int row = i;   // row: the one the last token was chosen from
             for (int k = 0; k < nd && run; k++) if (own[k] == i) {
-                s.guess.used++; run = s.last == dt[k] && !llama_vocab_is_eog(g_vocab, s.last);
+                s.guess.used++; if (s.guess.hd == dt[k]) { s.guess.band[s.guess.hc][2]++; s.guess.band[s.guess.hc][3] += s.last == dt[k]; } run = s.last == dt[k] && !llama_vocab_is_eog(g_vocab, s.last);
                 guessing([&] { s.guess.seen(s.last); });
-                if (run) { s.guess.right++; nright++; take(s, nc + k); }
+                if (run) { s.guess.right++; nright++; take(s, row = nc + k); }
             }
             if (run) guessing([&] { s.guess.seen(s.last); });
+            if (g_head && nc < rows_max() && nc <= 4) guessing([&] { s.guess.head(row, s.last, nc); });
         }
         live::decode(nc + nright, td1 - td0 + g_guess_us); g_guess_us = 0;
         {   // env PE_STEP_STATS: where a decode step's wall time goes (GPU call / sampling / rest of the loop)
@@ -668,6 +671,11 @@ int main(int argc, char** argv) { cpu::rest();
     const bool fixed = getenv("PE_FIXED_KV") != nullptr;
     const int slot_ctx = getenv("PE_SLOT_CTX") ? atoi(getenv("PE_SLOT_CTX")) : ctx;
     if (!pe::init(argv[1], fixed ? ctx : slot_ctx, fixed ? 0 : ctx)) { fprintf(stderr, "engine init failed\n"); return 1; }
+    if (g_drafts && pe::max_slots() < 2) fprintf(stderr, "guessed tokens: need at least two agent slots, off\n");
+    if (g_drafts && pe::draft_init) {   // the head: PE_DRAFT_DIR, else ~/.local/state/tenseries/heads/<model> if that exists, else guesses from the text only
+        std::string d = getenv("PE_DRAFT_DIR") ? getenv("PE_DRAFT_DIR") : ""; if (d.empty() && getenv("HOME")) { d = std::string(getenv("HOME")) + "/.local/state/tenseries/heads/muse-glimmer-1.5-30b"; if (access((d + "/head.safetensors").c_str(), R_OK)) d.clear(); }
+        if (!d.empty() && pe::max_slots() > 1) g_head = pe::draft_init(d.c_str()); if (g_head) fprintf(stderr, "draft head: %s\n", g_hrate.read(d + "/margins.txt") ? "rates from margins.txt" : "no margins.txt, start rates");
+        if (g_head && g_context.read(d + "/context.txt")) fprintf(stderr, "draft head: up to %d more candidates from the last %d tokens\n", g_context.most, g_context.window); }
     static const std::string marker = get_media_marker();
     if (mmproj) {
         mtmd_context_params p = mtmd_context_params_default();
@@ -761,7 +769,7 @@ int main(int argc, char** argv) { cpu::rest();
             if (!files.empty() && !g_mctx) throw std::invalid_argument("image input needs the server started with an mmproj");
             r = std::make_shared<Request>();
             video::Load media(g_mctx, [&req] { return req.is_connection_closed(); });
-            r->prompt = media.run([&] { return tokenize_chat_prompt(g_vocab, g_mctx, session, files, false, media.opt()); }); r->np = (int)r->prompt.size(); r->media = media.hold();
+            r->prompt = media.run([&] { return tokenize_chat_prompt(g_vocab, g_mctx, session, files, chat_tokens::whole(g_vocab, session.prompt()), media.opt()); }); r->np = (int)r->prompt.size(); r->media = media.hold();
             r->params = server_schema::eval_llama_cmpl_schema(g_vocab, g_params, g_bias_eog, data);
             if (session.has_template()) {
                 session.apply_sampling(r->params.sampling);
@@ -782,7 +790,7 @@ int main(int argc, char** argv) { cpu::rest();
             std::vector<raw_buffer> files; common_chat_session session;
             json data = oaicompat_chat_params_parse(g_vocab, body, C.chat, files, session, true);
             video::Load media(g_mctx, [&req] { return req.is_connection_closed(); });
-            auto toks = media.run([&] { return tokenize_chat_prompt(g_vocab, g_mctx, session, files, false, media.opt(), true); });
+            auto toks = media.run([&] { return tokenize_chat_prompt(g_vocab, g_mctx, session, files, chat_tokens::whole(g_vocab, session.prompt()), media.opt(), true); });
             send_json(res, json{ {"input_tokens", (int)toks.size()} });
         } catch (const std::exception& e) { send_error(res, e.what(), ERROR_TYPE_INVALID_REQUEST); }
     });

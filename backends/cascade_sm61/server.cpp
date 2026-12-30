@@ -8,6 +8,7 @@
 #include "engine_api.h"
 #include "../../common/cpu.h"
 #include "../../common/live.h"
+#include "../../common/chat_tokens.h"
 #include "server-common.h"
 #include "server-task.h"
 #include "server-chat.h"
@@ -630,7 +631,12 @@ int main(int argc, char** argv) { cpu::rest();
         if (!mtmd_decode_use_mrope(g_mctx)) { fprintf(stderr, "unexpected position type of the vision encoder\n"); return 1; }
     }
     C.chat.use_jinja = true; C.chat.prefill_assistant = true; C.chat.reasoning_format = COMMON_REASONING_FORMAT_DEEPSEEK;
-    C.chat.tmpls = common_chat_templates_init(vm, "");
+    // NVIDIA's template writes an old answer that comes back without its thinking (most clients drop it) as "<think></think>answer". With thinking on, the model copies that and often ends the new answer at once: empty in
+    // 4 of 70 real follow-up questions, in llama.cpp too. Such answers are written without the marks; answers that come with their thinking, and chats with thinking off, stay as NVIDIA writes them
+    { std::string tm = llama_model_chat_template(vm, nullptr) ? llama_model_chat_template(vm, nullptr) : ""; int n = 0; auto put = [&](const std::string& a, const std::string& b) { const size_t p = tm.find(a); if (p != std::string::npos && tm.find(a, p + 1) == std::string::npos) { tm.replace(p, a.size(), b); n++; } };
+      put("{%- set content = \"<think></think>\" ~ content -%}", "{%- if not enable_thinking -%}{%- set content = \"<think></think>\" ~ content -%}{%- endif -%}"); put("                    {{- \"<think></think>\" -}}\n", "                    {%- if not enable_thinking %}{{- \"<think></think>\" -}}{%- endif %}\n");
+      if (n != 2) { tm.clear(); fprintf(stderr, "chat template: not the known one, used as it is; follow-up questions may get empty answers\n"); }
+      C.chat.tmpls = common_chat_templates_init(vm, tm); }
     C.chat.allow_image = g_mctx && mtmd_support_vision(g_mctx); C.chat.allow_audio = false; C.chat.allow_video = false;
     C.chat.enable_thinking = true;
     std::thread sched([] { cpu::main_thread(); scheduler(); }); sched.detach();
@@ -672,7 +678,7 @@ int main(int argc, char** argv) { cpu::rest();
     srv.Get("/props", [&C](const httplib::Request&, httplib::Response& res) {
         send_json(res, json{ {"model_alias", g_model_name}, {"total_slots", pe::max_slots()},
                              {"default_generation_settings", { {"n_ctx", pe::n_ctx()} }}, {"kv_pool_tokens", pe::kv_pool_tokens()}, {"kv_free_tokens", pe::kv_free_tokens()},
-                             {"modalities", { {"vision", C.chat.allow_image}, {"audio", false} }},
+                             {"modalities", { {"vision", C.chat.allow_image}, {"audio", false} }}, {"media_marker", get_media_marker()},
                              {"chat_template", common_chat_templates_source(C.chat.tmpls.get())}, {"build_info", "tenseries"} });
     });
     srv.Get("/slots", [](const httplib::Request&, httplib::Response& res) {
@@ -698,7 +704,7 @@ int main(int argc, char** argv) { cpu::rest();
             json data = oaicompat_chat_params_parse(g_vocab, body, C.chat, files, session, true);
             if (!files.empty() && !g_mctx) throw std::invalid_argument("image input needs the server started with an mmproj");
             r = std::make_shared<Request>();
-            r->prompt = tokenize_chat_prompt(g_vocab, g_mctx, session, files, false, mtmd_helper_init_opt_default());
+            r->prompt = tokenize_chat_prompt(g_vocab, g_mctx, session, files, chat_tokens::whole(g_vocab, session.prompt()), mtmd_helper_init_opt_default());
             r->params = server_schema::eval_llama_cmpl_schema(g_vocab, g_params, g_bias_eog, data);
             if (session.has_template()) {
                 session.apply_sampling(r->params.sampling);
@@ -718,7 +724,7 @@ int main(int argc, char** argv) { cpu::rest();
             json body = server_chat_convert_anthropic_to_oai(json::parse(req.body));
             std::vector<raw_buffer> files; common_chat_session session;
             json data = oaicompat_chat_params_parse(g_vocab, body, C.chat, files, session, true);
-            auto toks = tokenize_chat_prompt(g_vocab, g_mctx, session, files, false, mtmd_helper_init_opt_default(), true);
+            auto toks = tokenize_chat_prompt(g_vocab, g_mctx, session, files, chat_tokens::whole(g_vocab, session.prompt()), mtmd_helper_init_opt_default(), true);
             send_json(res, json{ {"input_tokens", (int)toks.size()} });
         } catch (const std::exception& e) { send_error(res, e.what(), ERROR_TYPE_INVALID_REQUEST); }
     });

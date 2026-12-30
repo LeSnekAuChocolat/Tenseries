@@ -1,5 +1,7 @@
 /* SPDX-License-Identifier: MPL-2.0 */ // qmat.cuh — quantized weight matrices in the engine: load-time repack + GEMV dispatch (mode A, sm_60).
 #pragma once
+enum { QMAT_EXACT_COLS = 6 };   // up to this many columns qmat_gemv gives the same bits as column by column; more take another kernel that rounds differently (qmat.cu): never use more in a decode step
+
 #include <cuda_fp16.h>
 #include <cstdint>
 #include <cstddef>

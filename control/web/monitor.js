@@ -185,7 +185,7 @@ async function refresh() {
       loadCatalog();
     }
     if (noticeKind === "error" || noticeKind === "info") notice("");
-    renderCards(); renderLive(); renderGpus(); renderDeployments(); updateUptimes(); renderRequests();
+    renderCards(); renderNotes(); renderLive(); renderGpus(); renderDeployments(); renderIdle(); updateUptimes(); renderRequests();
     if (selected) await refreshDetail();
     text("version", status.version ? `Engine ${status.version} · up ${dur(status.uptime_s)}` : "");
     text("updated", `Live · updated ${new Date().toLocaleTimeString()}`);
@@ -285,6 +285,7 @@ function renderGpus() {
       el("div", {class: "small", text: `Compute capability ${g.cc ?? "?"}`}),
       bar,
       el("div", {class: "small", text: `VRAM ${gb(g.mem_used_mb)} / ${gb(g.mem_total_mb)} GB${pct !== null ? ` (${pct}%)` : ""}`}),
+      g.foreign ? el("div", {class: "small foreign", text: g.foreign.charAt(0).toUpperCase() + g.foreign.slice(1)}) : null,
       el("div", {class: "kv"},
         el("div", null, el("span", {text: "Utilization"}), el("b", {text: isNum(g.util) ? `${g.util}%` : "—"})),
         el("div", null, el("span", {text: "Temperature"}), el("b", {text: isNum(g.temp) ? `${g.temp} °C` : "—"})),
@@ -351,7 +352,7 @@ function fillDep(row, d) {
         el("div", {class: "dep-title"}, el("strong", {text: d.id}), tag(s, s), busy ? tag("warn", "working…") : null),
         el("div", {class: "small", text: `${d.model_name || d.model || "?"} · backend ${d.backend || "?"}${d.port ? ` · port ${d.port}` : ""}${d.pid ? ` · pid ${d.pid}` : ""}`})),
       el("div", {class: "controls"},
-        btn("start", s === "stopped" || s === "error"),
+        btn("start", s === "stopped" || s === "error" || s === "waiting"),
         btn("stop", s !== "stopped"),
         btn("restart", s === "ready" || s === "starting" || s === "error"))),
     el("div", {class: "dep-facts"},
@@ -362,6 +363,7 @@ function fillDep(row, d) {
       fact("Ready after", secs(d.ready_s)),
       fact("Model", d.model || "—")),
     s === "ready" ? memoryView(d) : null,
+    ramView(d, running),
     optionTags(d),
     d.last_error ? el("div", {class: "dep-error", role: "note", text: `Last error: ${errText(d.last_error)}`}) : null);
 }
@@ -388,6 +390,62 @@ function memoryView(d) {
     el("div", {class: "small", text: `Context memory in use: ${count(v)} of ${count(m.kv_vram_tokens)} tokens in VRAM, ${count(r)} in RAM${m.kv_ram_limit_tokens ? ` (up to ${count(m.kv_ram_limit_tokens)})` : ""}`}),
     slots.map(slot),
     m.swapped_in_bytes + m.swapped_out_bytes > 0 ? el("div", {class: "small", text: `Moved since start: ${gib(m.swapped_out_bytes)} GB to RAM, ${gib(m.swapped_in_bytes)} GB back${moved ? ` · last ${rec.seconds} s: ${gib(moved)} GB` : ""}`}) : null);
+}
+// notes from the control program (e.g. a changed default); closed ones are remembered in this browser
+function renderNotes() {
+  const host = $("notes"); if (!host) return;
+  let shut = []; try { shut = JSON.parse(localStorage.getItem("pe-notes-closed") || "[]"); } catch (e) { shut = []; }
+  const list = (status.notices || []).filter(n => n && typeof n.id === "string" && !shut.includes(n.id));
+  if (JSON.stringify(list.map(n => n.id)) === host.dataset.ids) return;
+  host.dataset.ids = JSON.stringify(list.map(n => n.id));
+  fill(host, list.map(n => el("div", {class: "note", role: "note"}, el("span", {text: n.text}),
+    el("button", {type: "button", class: "link", "aria-label": "Close this note", onclick: () => {
+      try { localStorage.setItem("pe-notes-closed", JSON.stringify([...shut, n.id])); } catch (e) { /* private mode: closes until reload */ }
+      host.dataset.ids = ""; status.notices = (status.notices || []).filter(x => x.id !== n.id); renderNotes(); }}, "Close"))));
+}
+// models whose files are on the drive but that no deployment uses
+function renderIdle() {
+  const host = $("idle"); if (!host) return;
+  const list = (status.installed_idle || []).filter(m => m && typeof m.id === "string");
+  const s = JSON.stringify(list);
+  if (host.dataset.s === s) return;
+  host.dataset.s = s;
+  if (!list.length) { fill(host, []); return; }
+  fill(host, [el("div", {class: "small idle"},
+    el("b", {text: "Also installed, not running: "}), el("span", {text: list.map(m => m.name || m.id).join(", ")}),
+    el("div", {text: "To run one, open the settings editor below, choose it as the model of a deployment and save. It replaces the model on that card."}))]);
+}
+// RAM: the check at start (worst case, what stays free, K/V in RAM on/off) and a calm line while context really lies in RAM
+function ramView(d, running) {
+  const r = d.ram, m = d.memory, gb = x => (+x).toFixed(x < 10 ? 1 : 0);
+  if (d.ram_wait) return el("div", {class: "mem"}, tag("warn", "waiting for RAM"), el("span", {class: "small", text: ` ${d.ram_wait}`}));
+  if (!running || !r) return null;
+  const inRam = m && (m.slots || []).reduce((a, x) => a + (x.ram_tokens || 0), 0);
+  return el("div", {class: "mem"},
+    el("div", {class: "small", text: `RAM check at start: worst case ${gb(r.worst_gb)} GB, ${gb(Math.max(0, r.left_gb))} GB stay free (${r.verdict})` +
+      (r.kv_text ? ` · context in RAM: ${r.kv_text}` : "") + (r.video_text ? ` · video frames: ${r.video_text}` : "")}),
+    inRam ? el("div", null, tag("ok", "context in RAM"),
+      el("span", {class: "small", text: ` ${count(inRam)} tokens${m.kv_ram_bytes ? ` (${gb(m.kv_ram_bytes / 1e9)} GB reserved` + (r.kv_gb ? ` of ${gb(r.kv_gb)} GB)` : ")") : ""}: a bit slower, no loss`})) : null);
+}
+// settings: worst case of every deployment in the draft, live while values change (before saving)
+let ramTimer = null, ramSeq = 0;
+function scheduleRamCheck() {
+  clearTimeout(ramTimer);
+  ramTimer = setTimeout(async () => {
+    const seq = ++ramSeq;
+    try {
+      const res = await api("/api/ramplan", {deployments: draft.map(cleanDep)});
+      if (seq !== ramSeq || !draft) return;
+      draft.forEach((d, i) => {
+        const box = $(`ed-${i}-ram`), p = (res.plans || []).find(x => x.id === d.id);
+        if (!box) return;
+        if (!p) { box.replaceChildren(); return; }
+        const cls = p.verdict === "refused" ? "bad" : p.verdict === "tight" ? "warn" : "ok";
+        box.replaceChildren(tag(cls, p.verdict === "refused" ? "would not start" : p.verdict), el("span", {class: "small", text: ` ${p.message}` +
+          (p.kv_text ? ` · context in RAM: ${p.kv_text}` : "") + (p.video_text ? ` · video frames: ${p.video_text}` : "") + ((p.notes || []).length ? ` · ${p.notes.join("; ")}` : "")}));
+      });
+    } catch (e) { /* the check is advice only; the start checks again */ }
+  }, 300);
 }
 function updateUptimes() {
   const now = Date.now() / 1000;
@@ -681,6 +739,7 @@ function depEditor(d, i) {
   box.append(ofs);
 
   box.append(el("ul", {class: "warn-list", id: `ed-${i}-warn`, "aria-live": "polite"}));
+  box.append(el("div", {class: "mem", id: `ed-${i}-ram`, "aria-live": "polite"}));
   return box;
 }
 function backendLabel(b) {
@@ -772,6 +831,7 @@ function updateWarnings() {
   const g = [];
   if (draft.length && !draft.some(d => d.enabled !== false)) g.push(["", "No deployment is enabled: the engine will serve nothing."]);
   $("global-warn").replaceChildren(...g.map(([cls, msg]) => el("li", {class: cls, text: msg})));
+  scheduleRamCheck();
 }
 
 // recommendations

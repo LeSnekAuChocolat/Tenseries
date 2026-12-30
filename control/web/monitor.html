@@ -63,6 +63,8 @@ h3{font-size:15px;margin:0}
 .mono{font-family:var(--pe-mono)}
 .notice{margin-top:14px;padding:10px 14px;border-radius:9px;background:var(--pe-bad-soft);color:var(--pe-bad-text);overflow-wrap:anywhere}
 .notice.ok{background:var(--pe-ok-soft);color:var(--pe-ok-text)}
+.note{margin-top:14px;padding:10px 14px;border-radius:9px;background:var(--pe-amber-soft);color:var(--pe-amber-text);display:flex;gap:12px;align-items:flex-start;overflow-wrap:anywhere}.note span{flex:1}
+.foreign{margin-top:6px;color:var(--pe-amber-text)}.idle{margin-top:14px}.idle div{margin-top:4px}
 
 /* gate */
 #gate{margin-top:22px;max-width:620px}
@@ -84,7 +86,7 @@ section{margin-top:22px}
 .tag{display:inline-block;font-size:11px;line-height:1.5;border-radius:5px;padding:1px 7px;background:var(--pe-raised);color:var(--pe-text-dim);white-space:nowrap}
 .tag.ok,.tag.ready,.tag.completed,.tag.good{color:var(--pe-ok-text);background:var(--pe-ok-soft)}
 .tag.error,.tag.bad,.tag.disconnected{color:var(--pe-bad-text);background:var(--pe-bad-soft)}
-.tag.starting,.tag.stopping,.tag.generating,.tag.queued,.tag.warn,.tag.exp{color:var(--pe-amber-text);background:var(--pe-amber-soft)}
+.tag.waiting,.tag.starting,.tag.stopping,.tag.generating,.tag.queued,.tag.warn,.tag.exp{color:var(--pe-amber-text);background:var(--pe-amber-soft)}
 .tag.info{color:var(--pe-accent-text);background:var(--pe-accent-soft)}
 .tags{display:flex;flex-wrap:wrap;gap:5px}
 
@@ -207,8 +209,8 @@ dialog p{margin:0 0 6px;color:var(--pe-text-dim)}
 @media(max-width:900px){.workspace{grid-template-columns:1fr}.requests{border-right:0;border-bottom:1px solid var(--pe-border);max-height:280px}.brand small{display:none}.opt{grid-template-columns:1fr}.opt-ctl{justify-content:flex-start}}
 @media(max-width:600px){.mem-slot{grid-template-columns:1fr;gap:3px}main{padding:18px 12px 30px}header{padding:0 12px;height:58px}.brand{font-size:18px}.cards{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.card{padding:11px 12px}.value{font-size:21px}.dep{padding:14px}.dep-facts,.facts{grid-template-columns:repeat(2,minmax(0,1fr))}.panel-bar{align-items:flex-start;flex-direction:column}.panel-body{padding:14px}#search{width:100%}.filters{width:100%}.kv{grid-template-columns:repeat(3,minmax(0,1fr))}footer{flex-direction:column;gap:4px}h1{font-size:23px}}
 /* chat */
-.chat-log{height:360px;overflow:auto;padding:14px 20px;display:flex;flex-direction:column;gap:10px;border-bottom:1px solid var(--pe-border)}
-.chat-msg{max-width:85%;padding:9px 13px;border-radius:var(--pe-radius-sm);background:var(--pe-raised);border:1px solid var(--pe-border-soft)}
+.chat-log{height:min(60vh,640px);min-height:240px;resize:vertical;overflow:auto;padding:14px 20px;display:flex;flex-direction:column;gap:10px;border-bottom:1px solid var(--pe-border)}
+.chat-msg{flex:none;max-width:85%;padding:9px 13px;border-radius:var(--pe-radius-sm);background:var(--pe-raised);border:1px solid var(--pe-border-soft)}
 .chat-msg.user{align-self:flex-end;background:var(--pe-accent-soft)}
 .chat-msg.assistant{align-self:flex-start}
 .chat-msg.failed{border-color:var(--pe-bad)}
@@ -259,6 +261,7 @@ dialog p{margin:0 0 6px;color:var(--pe-text-dim)}
       <div class="card"><div class="label">Average decode speed</div><div id="c-speed" class="value">—</div><div class="small">Token-weighted · tokens / second</div></div>
       <div class="card"><div class="label">Host RAM available</div><div id="c-ram" class="value">—</div><div id="c-ram-sub" class="small">—</div></div>
     </div>
+    <div id="notes" aria-live="polite"></div>
 
     <section class="panel" aria-labelledby="live-h">
       <div class="panel-bar"><h2 id="live-h">Live speed and prompts</h2><span class="small">Speeds cover the last 10 seconds of work, all agents together</span></div>
@@ -273,6 +276,7 @@ dialog p{margin:0 0 6px;color:var(--pe-text-dim)}
     <section class="panel" aria-labelledby="deps-h">
       <div class="panel-bar"><h2 id="deps-h">Deployments</h2><span class="small">Start, stop or restart a backend. Changing options needs a restart.</span></div>
       <div id="deployments"></div>
+      <div id="idle"></div>
     </section>
 
     <section class="panel" aria-labelledby="chat-h">

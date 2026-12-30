@@ -72,7 +72,7 @@
       "recommended": "1",
       "experimental": true,
       "description": "Guesses up to three next words from the text so far and with a small trained helper, and checks them together with the current word. Wrong guesses are thrown away. Works while 1 to 3 agents are writing; needs about 200 MB of video memory, a third of it is taken from the context memory (about 6,000 tokens).",
-      "effect": "Boosts decode by about 20% in agent work and by up to 90% when text is copied; almost no change in normal chat",
+      "effect": "Boosts decode by about 30% in agent work with 1 agent and by about 10% with 2 or 3, by up to 95% when text is copied, and by about 10% in normal chat with 1 agent",
       "quality": "No loss"
     },
     {
@@ -133,18 +133,46 @@
     },
     {
       "env": "PE_KV_RAM_GB",
-      "label": "RAM for idle agents",
+      "label": "RAM for the context of agents",
       "type": "number",
-      "default": "0",
-      "recommended": "0",
-      "experimental": true,
+      "default": "",
+      "recommended": "",
+      "experimental": false,
       "min": 0,
       "max": 32,
       "unit": "GB",
-      "description": "When video memory is full, the context of idle agents goes to RAM instead of being dropped. It is brought back completely before the agent continues.",
-      "effect": "Continuing an idle conversation of 12,000 tokens took about 0.06 s longer from RAM than from video memory; reading it again takes about 8 s",
+      "description": "When video memory is full, part of the agents' context goes to RAM: first that of agents that are doing nothing, then also that of running ones. So a new agent can start right away instead of waiting until another one is done.",
+      "effect": "Nothing changes while everything fits into video memory. With 4 agents that did not fit, the last one got its first word after 1 instead of 13 seconds, and all were done about equally fast or a little faster",
       "quality": "No loss",
-      "change": "Higher: more idle conversations stay cached, but the n-gram file (about 20 GB) has less RAM for its cache, which can slow Qwen4 down. Lower: the other way round. 0 = off."
+      "change": "Higher: more agents and longer conversations fit, but the n-gram file (about 20 GB) has less RAM for its cache, which can slow Qwen4 down. Lower: the other way round. 0 = off: agents that do not fit wait. Empty = auto. A number is kept and only checked: the start is refused if it does not fit. Auto leaves 8 GB of RAM for the n-gram file's cache first (all of it if the file lies on a spinning disk). Slow drive, also in a virtual machine: leave more RAM free, i.e. set a lower number.",
+      "empty": "auto: up to 8 GB, as much as the RAM check allows (0 if there is no room); see the RAM line of the deployment"
+    },
+    {
+      "env": "PE_VIDEO_MAX_MB",
+      "label": "Memory for video frames",
+      "type": "number",
+      "default": "",
+      "recommended": "",
+      "experimental": false,
+      "min": 256,
+      "max": 32768,
+      "unit": "MB",
+      "description": "RAM for the frames of the videos that are being read, for all requests together. Only taken while videos are read.",
+      "effect": "Larger: longer or sharper videos are accepted. A video that needs more is refused with a message that names this limit",
+      "quality": "No loss",
+      "empty": "auto: 4096 MB if the RAM check allows it, otherwise less, at least 1024 MB",
+      "change": "Higher: longer videos at a higher resolution, but less RAM for other programs. Lower: the other way round. A number is kept and only checked by the RAM check."
+    },
+    {
+      "env": "PE_KV_RAM_ACTIVE",
+      "label": "Running agents may use RAM too",
+      "type": "bool",
+      "default": "1",
+      "recommended": "1",
+      "experimental": true,
+      "description": "Only matters while context lies in RAM (the setting above is automatic or a number above 0). On: all agents work at the same time, nobody waits long, but the first one is served slower while others are running. Off: only agents that are doing nothing go to RAM; an agent that does not fit waits until another one is done.",
+      "effect": "Two agents that do not fit write at about 48 instead of 87 tokens per second each, but at the same time instead of one after the other",
+      "quality": "No loss"
     }
   ],
   "param_help": {

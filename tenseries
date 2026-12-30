@@ -499,7 +499,7 @@ def start(wait=True):
 
 def wait_ready(limit=900):
     say("Loading the model. The first start can take a few minutes ...")
-    t0, seen = time.time(), 0
+    t0, seen, since = time.time(), 0, None
     while time.time() - t0 < limit:
         st = running()
         if st:
@@ -511,6 +511,15 @@ def wait_ready(limit=900):
                     fail("see docs/troubleshooting.md, or run `tenseries logs`.")
             if on and all(d["state"] == "ready" for d in on):
                 return where()
+            held = [d for d in on if d["state"] == "waiting"]                    # refused by the RAM check, tried again by the server
+            since = since or time.time() if held and all(d["state"] in ("ready", "waiting") for d in on) else None
+            if since and time.time() - since > 4:
+                for d in held:
+                    say(f"\n{d['model_name']}: {d['last_error']}")
+                say("\nClose other programs, or make the values smaller in the settings on the monitor page (context in RAM, layers in RAM). See docs/troubleshooting.md.")
+                if len(held) < len(on):
+                    return where()
+                fail("no model is running yet. It starts by itself as soon as enough memory is free; `tenseries status` shows the state.")
         elif time.time() - (seen or t0) > 30:
             fail("the server does not answer. `tenseries logs` shows why.")
         time.sleep(1)
@@ -586,7 +595,8 @@ def fit_pool(d, cat, cards):
     """The presets use almost the whole card. If the desktop or another program holds some of it, take less context memory."""
     b = next(x for x in cat["backends"] if x["id"] == d["backend"])
     held = max(c["used"] for c in cards if c["index"] in d["gpus"])
-    if b.get("fills_card") or str(d["options"].get("PE_KV_RAM_GB", "0")) not in ("", "0"):      # this engine measures the free memory and moves the rest to RAM
+    kv = str(d["options"].get("PE_KV_RAM_GB", "" if b["id"].startswith("muse") else "0"))      # empty = auto; Qwen4's pool is the part on the card, so it is cut below
+    if b.get("fills_card") or kv != "0" and (kv or b["id"].startswith("muse")):      # this engine measures the free memory and moves the rest to RAM
         if min(c["total"] - c["used"] for c in cards if c["index"] in d["gpus"]) < b["min_vram_mb"]:
             say(f"\nNote: other programs, for example the desktop, use {held / 1024:.1f} GB on the card. It will work more slowly than it could. "
                 "Close them if you can; `nvidia-smi` lists them.")

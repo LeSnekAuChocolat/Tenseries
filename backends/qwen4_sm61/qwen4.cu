@@ -91,22 +91,23 @@ __global__ void k_update_norm(float* __restrict__ X, Upd u, const float* __restr
 // unnormalised and k_hcup applies the scalar r_s to the partial sums of stream s. No block-wide reduction, many small blocks.
 // ss[warp] = partial sums of squares (64 per stream).
 template <int KO> __global__ void k_update(float* __restrict__ X, Upd u, const float* __restrict__ gamma, uint4* __restrict__ q, float* __restrict__ qs, float* __restrict__ ss) {
-    const int i = blockIdx.x * blockDim.x + threadIdx.x, s = i / E, d = i % E; float x = X[i];
-    if (KO) { float a[KO + 1], b[KO + 1]; const float y = u.o2 ? u.o2[d] : 0.f, g = u.o2 ? u.g2[0] : 0.f, j = u.inj[s];
+    const int i = blockIdx.x * blockDim.x + threadIdx.x, s = i / E, d = i % E, c = s / HC; float x = X[i];   // row c: every array holds the rows of the sequences one behind the other
+    if (KO) { float a[KO + 1], b[KO + 1]; const float y = u.o2 ? u.o2[c * E + d] : 0.f, g = u.o2 ? u.g2[c] : 0.f, j = u.inj[s];
 #pragma unroll
-        for (int k = 0; k < KO; k++) { a[k] = u.o[k * E + d]; b[k] = u.wo ? u.wo[k] : 1.f; }
+        for (int k = 0; k < KO; k++) { a[k] = u.o[(c * KO + k) * E + d]; b[k] = u.wo ? u.wo[c * KO + k] : 1.f; }
         float v = u.o2 ? sigm(g) * y : 0.f;
 #pragma unroll
         for (int k = 0; k < KO; k++) v = fmaf(a[k], b[k], v);
         x = fmaf(j, v, x); X[i] = x; }
-    act_store(x * gamma[i], q, qs, i >> 5); const float a = wsum(x * x); if (!(threadIdx.x & 31)) ss[i >> 5] = a; }
+    act_store(x * gamma[i % HD], q, qs, i >> 5); const float a = wsum(x * x); if (!(threadIdx.x & 31)) ss[i >> 5] = a; }
 // hc_up GEMV (Q8_0, 256 -> 4 x 2048) fused with its input activation (sum of the hc_down parts, silu) and its consumer
 // (sigmoid gate, mean over the streams, quantization). Rows are stored so that one chunk holds 4 values of d for the 4 streams
 // (fold = stream); a block of 8 warps makes 32 consecutive values = one activation record.
 __global__ void k_hcup(const uint8_t* __restrict__ W, const float* __restrict__ lo, const float* __restrict__ ss, const float* __restrict__ X, const float* __restrict__ gamma, float eps,
         float* __restrict__ inj, float* __restrict__ mix, uint4* __restrict__ q, float* __restrict__ qs) {
+    const int c = blockIdx.x / (E / 32), bx = blockIdx.x % (E / 32); lo += c * 8 * (LR + HC); ss += c * (HD / 32); X += c * HD; inj += c * HC; mix += c * E; q += c * (E / 32) * 4; qs += c * (E / 32);   // row c, one behind the other
     __shared__ uint32_t ah[8][8], al[8][8]; __shared__ float as[8], rs[HC], md[32]; const int t = threadIdx.x, lane = t & 31, wp = t >> 5, f = lane >> 3, sb = lane & 7;
-    Frag<Q80> fr; const int item = blockIdx.x * 8 + wp; load<Q80>(fr, W + Lay<Q80>::off(item, 0, E / 4, 32), lane, 32);
+    Frag<Q80> fr; const int item = bx * 8 + wp; load<Q80>(fr, W + Lay<Q80>::off(item, 0, E / 4, 32), lane, 32);
     { float a = ss[t]; a = wsum(a); if (lane == 0) md[wp] = a; }                                    // 256 partial sums: 2 warps per stream
     __syncthreads(); if (t < HC) rs[t] = rsqrtf((md[2 * t] + md[2 * t + 1]) / E + eps); __syncthreads();
     { float p[8];
@@ -117,7 +118,7 @@ __global__ void k_hcup(const uint8_t* __restrict__ W, const float* __restrict__ 
       for (int k = 0; k < HC; k++) v += rs[k] * (p[2 * k] + p[2 * k + 1]);
       v = silu(v * (1.f / HC)); const float m = wmax(fabsf(v)); const int x = __float2int_rn(v * (m > 0.f ? 32639.f / m : 0.f)), l = (int)(int8_t)(x & 0xff);
       ((uint8_t*)ah[wp])[lane] = (uint8_t)((x - l) >> 8); ((uint8_t*)al[wp])[lane] = (uint8_t)l; if (lane == 0) as[wp] = m * (1.f / 32639.f); }
-    if (blockIdx.x == 0 && t < HC) { float v = 0.f; for (int k = 0; k < HC; k++) v += rs[k] * (lo[2 * k * (LR + HC) + LR + t] + lo[(2 * k + 1) * (LR + HC) + LR + t]); inj[t] = 2.f * sigm(v * (1.f / HC)); }
+    if (bx == 0 && t < HC) { float v = 0.f; for (int k = 0; k < HC; k++) v += rs[k] * (lo[2 * k * (LR + HC) + LR + t] + lo[(2 * k + 1) * (LR + HC) + LR + t]); inj[t] = 2.f * sigm(v * (1.f / HC)); }
     __syncthreads();
     float o[R]; const float sc = as[sb];
 #pragma unroll
@@ -129,7 +130,7 @@ __global__ void k_hcup(const uint8_t* __restrict__ W, const float* __restrict__ 
         for (int o = 4; o; o >>= 1) v += __shfl_xor_sync(0xffffffff, v, o);
         const int i = f * E + item * 4 + r; v = X[i] * gamma[i] * rs[f] * sigm(v); v += __shfl_xor_sync(0xffffffff, v, 8); v += __shfl_xor_sync(0xffffffff, v, 16); o[r] = v * (1.f / HC); }
     if (lane < R) md[wp * 4 + lane] = lane == 0 ? o[0] : lane == 1 ? o[1] : lane == 2 ? o[2] : o[3];
-    __syncthreads(); if (t < 32) { const int d = blockIdx.x * 32 + t; mix[d] = md[t]; act_store(md[t], q, qs, blockIdx.x); } }
+    __syncthreads(); if (t < 32) { const int d = bx * 32 + t; mix[d] = md[t]; act_store(md[t], q, qs, bx); } }
 __global__ void k_lo(const float* __restrict__ lo, int ks, int stride, float* __restrict__ out, uint4* __restrict__ q, float* __restrict__ qs) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x; float v = 0.f; for (int k = 0; k < ks; k++) v += lo[k * stride + i];
     v = silu(v * (1.f / HC)); if (out) out[i] = v; if (q) act_store(v, q, qs, i >> 5); }
@@ -190,6 +191,8 @@ __global__ void k_ffact(const float* __restrict__ y, const float* __restrict__ s
         __shared__ float red[16]; float a = 0.f; NOUNROLL for (int d = i; d < E; d += FF) a += mix[d] * gsh[d]; a = bsum(a, red); if (i == 0) gout[0] = a; }
     act_store(silu(g) * u, q, qs, (m * FF + i) >> 5);
 }
+__global__ void k_dot(const float* __restrict__ mix, const float* __restrict__ gsh, float* __restrict__ gout) {   // block of FF threads per sequence: the gate of the shared expert, summed as in k_ffact
+    __shared__ float red[16]; const float* x = mix + blockIdx.x * E; float a = 0.f; NOUNROLL for (int d = threadIdx.x; d < E; d += FF) a += x[d] * gsh[d]; a = bsum(a, red); if (threadIdx.x == 0) gout[blockIdx.x] = a; }
 // ---- PLE (n-gram embedding) block: kv = [key HD | value E]; hist ring of 16 normalized rows ----
 __global__ void k_ple(float* __restrict__ X, const float* __restrict__ kv, const float* __restrict__ nk, const float* __restrict__ nq, const float* __restrict__ nc, const float* __restrict__ cw, float* __restrict__ hist, int pos, float eps) {
     __shared__ float red[32]; const int s = blockIdx.x; enum { n = E / 512 }; float k[n], x[n], a = 0.f, b = 0.f;
@@ -244,7 +247,8 @@ static uint8_t* up_hcup(const gguf::Tensor& t) { if (t.type != 8 || t.ne[0] != L
     for (int d = 0; d < E; d++) for (int s = 0; s < HC; s++) memcpy(&c[((d >> 2) * 16 + s * 4 + (d & 3)) * rb], t.data + ((size_t)s * E + d) * rb, rb);
     repack<Q80>(c.data(), LR, HD, h.data()); uint8_t* p = dmalloc<uint8_t>(h.size()); CK(cudaMemcpy(p, h.data(), h.size(), cudaMemcpyHostToDevice)); g_wbytes += h.size(); return p; }
 struct Layer { bool rec; HCW ha, hf; QM qkvz, out, q; FM ba, kvi; float *cw, *dtb, *sa, *nw; AttnW an; FM router; QM gu, dn, sg, su, sd; bool smerge; float* gsh; };
-struct SLayer { float *hist = nullptr, *S = nullptr, *pend = nullptr; AttnC c{}; }; struct KvArr { CUdeviceptr p; int kind; std::vector<int> ch; };   // address range and the chunks mapped so far. kind 0: keys or values of a layer, 1: scales, 2: pooled keys
+struct SLayer { float *hist = nullptr, *S = nullptr, *pend = nullptr; AttnC c{}; }; struct KvArr { CUdeviceptr p; int kind; std::vector<int> ch; CUdeviceptr alt = 0; std::vector<int> av; };   // alt, av: second view for reading prompts (KvPool::view), av[chunk] = what is mapped there, -1 nothing
+     // address range and the chunks mapped so far. kind 0: keys or values of a layer, 1: scales, 2: pooled keys
 struct Slot { std::vector<SLayer> L; float* phist; int n_ctx; std::vector<int3> rp; std::vector<KvArr> kv; int cap = 0; };   // cap: tokens the mapped chunks can hold.   // rp: rotary position {time, row, column} of every token; empty while the sequence is text only (then = cell number)
 struct Model { int nl; float eps, base; std::vector<Layer> L; float* hgamma; FM hdown, hup; QM out; FM ple; float *pnk, *pnq, *pnc, *pcw; int ple_il; const uint16_t* emb; const uint8_t* ng; uint64_t mul[3]; std::vector<uint64_t> off, voc; int eos, nvocab, img; };
 static float* up_v(const gguf::Tensor& t) { size_t n = 1; for (int d = 0; d < t.ndim; d++) n *= t.ne[d]; std::vector<float> h(n); if (t.type == 0) memcpy(h.data(), t.data, n * 4); else if (t.type == 30) for (size_t i = 0; i < n; i++) { uint32_t v = (uint32_t)((const uint16_t*)t.data)[i] << 16; memcpy(&h[i], &v, 4); } else throw std::runtime_error("vector " + t.name);
@@ -275,7 +279,7 @@ static size_t g_sbytes = 0; template <class T> static T* smalloc(size_t n) { g_s
 // Two tiers: card memory first; what does not fit there goes to pinned RAM, chunk by chunk (mapped at the same address, read over PCIe). Slots have a rank (0 idle,
 // 1 reading a prompt, 2 writing): a slot may only push out chunks of slots with a lower rank, least recently used first, so chunks cannot bounce between active slots.
 // Within a slot keys and values (kind 0) go first: attention reads only the selected tokens there, but scans the pooled keys and scales of the whole context.
-enum { RAMC = 1 << 24 };   // chunk number + RAMC: a chunk in RAM
+enum { RAMC = 1 << 24, BUFC = 1 << 25 };   // chunk number + RAMC: a chunk in RAM, + BUFC: a chunk of the buffer (view)
 static double kvp_mem_available() { FILE* f = fopen("/proc/meminfo", "r"); if (!f) return 0; char l[128]; double kb = 0; while (fgets(l, sizeof l, f)) if (sscanf(l, "MemAvailable: %lf", &kb) == 1) break; fclose(f); return kb * 1024; }
 static struct KvPool { size_t gran = 0; int nl = 0, dev = 0; std::vector<CUmemGenericAllocationHandle> h, rh; std::vector<int> free, rfree, unborn; CUdeviceptr home = 0, rhome = 0; int ram_max = 0, ram_used = 0; bool idle_only = false;   // idle_only: only idle slots may lie in RAM
    
@@ -287,8 +291,18 @@ static struct KvPool { size_t gran = 0; int nl = 0, dev = 0; std::vector<CUmemGe
     int tokens(int c) const { size_t lo = 0, hi = (size_t)1 << 24; while (lo + KPOOL < hi) { const size_t m = (lo + hi) / 2 & ~(size_t)(KPOOL - 1); if (need(m) <= c) lo = m; else hi = m; } return (int)lo; }
     void access(CUdeviceptr p, size_t n) { CUmemAccessDesc a = {}; a.location.type = CU_MEM_LOCATION_TYPE_DEVICE; a.location.id = dev; a.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE; DK(cuMemSetAccess(p, n, &a, 1)); }
     bool create(int x) { const bool r = x >= RAMC; CUmemAllocationProp p = {}; p.type = CU_MEM_ALLOCATION_TYPE_PINNED; p.location.type = r ? CU_MEM_LOCATION_TYPE_HOST : CU_MEM_LOCATION_TYPE_DEVICE; p.location.id = r ? 0 : dev; if (cuMemCreate(&handle(x), gran, &p, 0) != CUDA_SUCCESS) return false; DK(cuMemMap(at(x), gran, 0, handle(x), 0)); access(at(x), gran); if (r) ram_live++; return true; }
-    CUmemGenericAllocationHandle& handle(int x) { return x >= RAMC ? rh[x - RAMC] : h[x]; }
-    CUdeviceptr at(int x) const { return x >= RAMC ? rhome + (size_t)(x - RAMC) * gran : home + (size_t)x * gran; }   // second, fixed address of a chunk, for copies
+    CUmemGenericAllocationHandle& handle(int x) { return x >= BUFC ? bh[x - BUFC] : x >= RAMC ? rh[x - RAMC] : h[x]; }
+    // Reading a prompt with keys and values in RAM: every group of tokens would fetch its pools over the bus again. Instead the chunks of a layer that lie in RAM are copied to a buffer on the card once per batch,
+    // and the attention reads a second address range in which these chunks show the buffer. The buffer is the work memory for partial sums (Pre::gpart), which no matrix product uses during the attention
+    std::vector<CUmemGenericAllocationHandle> bh; CUdeviceptr bhome = 0; struct Cp { int buf, x; };
+    float* buffer(size_t bytes) { const int n = (int)((bytes + gran - 1) / gran); DK(cuMemAddressReserve(&bhome, (size_t)n * gran, gran, 0, 0)); CUmemAllocationProp p = {}; p.type = CU_MEM_ALLOCATION_TYPE_PINNED; p.location.type = CU_MEM_LOCATION_TYPE_DEVICE; p.location.id = dev; bh.resize(n);
+        for (int i = 0; i < n; i++) { if (cuMemCreate(&bh[i], gran, &p, 0) != CUDA_SUCCESS) throw std::runtime_error("not enough card memory for the work buffers"); map(bhome + (size_t)i * gran, BUFC + i); } return (float*)bhome; }
+    void hide(KvArr& a, int c) { if (c < (int)a.av.size() && a.av[c] >= 0) { DK(cuMemUnmap(a.alt + (size_t)c * gran, gran)); a.av[c] = -1; } }
+    // the second view of keys (k) and values of a layer for the first n tokens; cp: what has to be copied before it is read. No kernel may be running if `test` finds a change
+    bool view(KvArr& k, KvArr& v, int n, int n_ctx, std::vector<Cp>& cp, bool test) { int b = 0; bool ch = false; cp.clear(); for (KvArr* a : {&k, &v}) for (int c = 0; c < chunks(0, n); c++) { const int x = a->ch[c], w = x >= RAMC && b < (int)bh.size() ? BUFC + b++ : x; if (w >= BUFC) cp.push_back({w - BUFC, x});
+            if (c < (int)a->av.size() && a->av[c] == w) continue; ch = true; if (test) continue; if (!a->alt) { DK(cuMemAddressReserve(&a->alt, (size_t)chunks(0, n_ctx) * gran, gran, 0, 0)); a->av.assign(chunks(0, n_ctx), -1); } hide(*a, c); map(a->alt + (size_t)c * gran, w); a->av[c] = w; }
+        return ch; }
+    CUdeviceptr at(int x) const { return x >= BUFC ? bhome + (size_t)(x - BUFC) * gran : x >= RAMC ? rhome + (size_t)(x - RAMC) * gran : home + (size_t)x * gran; }   // second, fixed address of a chunk, for copies
     void init(int layers, size_t pool_tokens, double ram_gb = 0, int copies = 1) { nl = layers; CK(cudaGetDevice(&dev)); CK(cudaFree(0)); CUmemAllocationProp p = {}; p.type = CU_MEM_ALLOCATION_TYPE_PINNED; p.location.type = CU_MEM_LOCATION_TYPE_DEVICE; p.location.id = dev;
         DK(cuMemGetAllocationGranularity(&gran, &p, CU_MEM_ALLOC_GRANULARITY_MINIMUM)); const int n = need(pool_tokens) * copies; h.resize(n); for (int i = 0; i < 4; i++) nv[i] = nr[i] = 0; DK(cuMemAddressReserve(&home, (size_t)n * gran, gran, 0, 0)); if (const char* e = getenv("PE_RAM_KEEP_GB")) reserve = atof(e) * 1e9;
         for (int i = 0; i < n; i++) { if (!create(i)) throw std::runtime_error("not enough card memory for a KV pool of " + std::to_string(pool_tokens) + " tokens"); free.push_back(n - 1 - i); }
@@ -301,7 +315,7 @@ static struct KvPool { size_t gran = 0; int nl = 0, dev = 0; std::vector<CUmemGe
     struct Mv { int s, a, c, to; };
     void move(const std::vector<Mv>& m) { if (m.empty()) return; const auto t0 = std::chrono::steady_clock::now(); CK(cudaDeviceSynchronize());
         for (auto& v : m) CK(cudaMemcpyAsync((void*)at(v.to), (void*)at((*slots)[v.s].kv[v.a].ch[v.c]), gran, cudaMemcpyDefault, 0)); CK(cudaDeviceSynchronize());
-        for (auto& v : m) { auto& a = (*slots)[v.s].kv[v.a]; const CUdeviceptr p = a.p + (size_t)v.c * gran; DK(cuMemUnmap(p, gran)); map(p, v.to); put(a.ch[v.c]); a.ch[v.c] = v.to; (v.to >= RAMC ? out : in)++; }
+        for (auto& v : m) { auto& a = (*slots)[v.s].kv[v.a]; const CUdeviceptr p = a.p + (size_t)v.c * gran; hide(a, v.c); DK(cuMemUnmap(p, gran)); map(p, v.to); put(a.ch[v.c]); a.ch[v.c] = v.to; (v.to >= RAMC ? out : in)++; }
         for (auto& v : m) count(v.s); us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count(); }
     // move up to n chunks of slots with rank < r from the card to RAM; own >= 0: also keys and values of that slot
     int push_out(int n, int r, bool spare, int own = -1) { if (!slots) return 0; std::vector<int> o; for (int i = 0; i < (int)slots->size(); i++) if (rank[i] < r && i != own && i != busy) o.push_back(i); std::sort(o.begin(), o.end(), [&](int a, int b) { return rank[a] != rank[b] ? rank[a] < rank[b] : used[a] < used[b]; }); if (own >= 0) o.push_back(own);
@@ -316,7 +330,7 @@ static struct KvPool { size_t gran = 0; int nl = 0, dev = 0; std::vector<CUmemGe
 } g_kv;
 static void reset(Slot& s) { for (auto& l : s.L) if (l.S) { CK(cudaMemset(l.hist, 0, 4 * (QKV + ZD) * 4)); CK(cudaMemset(l.S, 0, SHV * SD * SD * 4)); CK(cudaMemset(l.pend, 0, SHV * 2 * SD * 4)); } CK(cudaMemset(s.phist, 0, 16 * HD * 4)); }
 static Slot new_slot(const Model& m, int n_ctx) { Slot s; s.n_ctx = n_ctx; s.phist = smalloc<float>(16 * HD); const int nl = g_kv.nl; int a = 0;
-    auto range = [&](int kind) { CUdeviceptr p; DK(cuMemAddressReserve(&p, (size_t)g_kv.chunks(kind, n_ctx) * g_kv.gran, g_kv.gran, 0, 0)); s.kv.push_back({p, kind, {}}); return p; }; float* sc = (float*)range(1); __half* pk = (__half*)range(2);
+    auto range = [&](int kind) { CUdeviceptr p; DK(cuMemAddressReserve(&p, (size_t)g_kv.chunks(kind, n_ctx) * g_kv.gran, g_kv.gran, 0, 0)); s.kv.push_back({p, kind, {}, 0, {}}); return p; }; float* sc = (float*)range(1); __half* pk = (__half*)range(2);
     for (auto& l : m.L) { SLayer x; if (l.rec) { x.hist = smalloc<float>(4 * (QKV + ZD)); x.S = smalloc<float>(SHV * SD * SD); x.pend = smalloc<float>(SHV * 2 * SD); }
         else { int8_t *k = (int8_t*)range(0), *v = (int8_t*)range(0); x.c = {k, v, sc + a * 16, sc + a * 16 + 8, smalloc<float>(KPOOL * IDIM), pk + (size_t)a * PKT * IDIM, nl}; a++; } s.L.push_back(x); } return s; }
 // map chunks so that the slot can hold n tokens; false (and nothing changed) if the pool has too few
@@ -330,7 +344,7 @@ static bool kv_map(Slot& s, int n) { if (n <= s.cap && !g_kv.idle_only) return t
     size_t k = 0; for (int pass = 1; pass >= 0; pass--) for (auto& a : s.kv) if ((a.kind != 0) == (pass == 1)) for (int c1 = g_kv.chunks(a.kind, n); (int)a.ch.size() < c1; k++) { g_kv.map(a.p + a.ch.size() * g_kv.gran, x[k]); a.ch.push_back(x[k]); }   // card chunks come first in x: pooled keys and scales get them
     s.cap = n; if (me >= 0) g_kv.count(me); return true; }
 // give back the chunks beyond n tokens
-static void kv_unmap(Slot& s, int n) { for (auto& a : s.kv) { const size_t c = n ? g_kv.chunks(a.kind, n) : 0; while (a.ch.size() > c) { DK(cuMemUnmap(a.p + (a.ch.size() - 1) * g_kv.gran, g_kv.gran)); g_kv.put(a.ch.back()); a.ch.pop_back(); } } s.cap = std::min(s.cap, n); if (g_kv.slots) for (int i = 0; i < (int)g_kv.slots->size(); i++) if (&(*g_kv.slots)[i] == &s) g_kv.count(i); }
+static void kv_unmap(Slot& s, int n) { for (auto& a : s.kv) { const size_t c = n ? g_kv.chunks(a.kind, n) : 0; while (a.ch.size() > c) { g_kv.hide(a, (int)a.ch.size() - 1); DK(cuMemUnmap(a.p + (a.ch.size() - 1) * g_kv.gran, g_kv.gran)); g_kv.put(a.ch.back()); a.ch.pop_back(); } } s.cap = std::min(s.cap, n); if (g_kv.slots) for (int i = 0; i < (int)g_kv.slots->size(); i++) if (&(*g_kv.slots)[i] == &s) g_kv.count(i); }
 // the first n tokens of slot s into slot d (which holds room for them); chunk by chunk, because one copy must not span two kinds of memory
 static void kv_dup(Slot& d, const Slot& s, int n, cudaStream_t st) { for (size_t i = 0; i < d.kv.size(); i++) { const size_t b = g_kv.bytes(d.kv[i].kind, n); for (size_t o = 0; o < b; o += g_kv.gran) CK(cudaMemcpyAsync((void*)(d.kv[i].p + o), (const void*)(s.kv[i].p + o), std::min(g_kv.gran, b - o), cudaMemcpyDefault, st)); } }
 
@@ -359,6 +373,7 @@ static void hc_mix(Model& m, Work& w, const HCW& h, const Upd& u, float* inj, cu
     switch (u.o ? u.ko : 0) { case 0: go(std::integral_constant<int, 0>()); break; case 1: go(std::integral_constant<int, 1>()); break; case 2: go(std::integral_constant<int, 2>()); break; case 4: go(std::integral_constant<int, 4>()); break; case 8: go(std::integral_constant<int, 8>()); break; default: throw std::runtime_error("update parts"); }
     P("update", st); if (h.down.ks != 8) throw std::runtime_error("hc_down split"); gemv(h.down, w.aH, w.lo, st); P("hc_down", st);
     k_hcup<<<E / 32, 256, 0, st>>>(h.up, w.lo, w.ss, w.X, h.gamma, m.eps, inj, w.mix, w.aM.q, w.aM.s); P("hc_up+mix", st); }
+struct Pre; template <int NC> static void hc_mix_n(Model& m, Pre& p, const HCW& h, const Upd& u, cudaStream_t st);
 static void tail(Model& m, Work& w, const Upd& u, cudaStream_t st);
 // decode: rotary positions of the token and of its pool, for a slot whose sequence holds an image (or beside one)
 static void dec_rope(ARows& a, int c, const Slot& s, int pos) { if (s.rp.empty()) { const int q = pos & ~(KPOOL - 1); a.cur[c] = make_int3(pos, pos, pos); a.first[c] = make_int3(q, q, q); } else { a.cur[c] = s.rp.at(pos); a.first[c] = s.rp.at(pos & ~(KPOOL - 1)); } a.mp = 2; }
@@ -394,7 +409,7 @@ struct Pre { const float* img = nullptr; int3 *rp, *h_rp; float* gpart; size_t n
 enum { SCH = 256, SCF = SCH * 40960 };   // tokens per selection chunk (fewer beyond 163840 tokens of context, so that their scores fit in SCF floats)
 static Pre new_pre(const Model& m, int T, int n_ctx) { Pre p; p.Tmax = T; { auto on = [](const char* k) { const char* v = getenv(k); return v && *v && atoi(v) != 0; }; p.a16 = !on("PE_ACT8") && !on("ACT8"); } auto F = [&](size_t n) { p.bytes += n * 4; return dmalloc<float>(n); }; auto A = [&](size_t K) { return Act{(uint4*)F(K / 2), F(K / 32)}; }; const size_t t = T, RW = QKV + ZD, sl = t * NUSE;
     p.emb = F(t * 2 * E); p.X = F(t * HD); p.ss = F(t * HC * 64); p.pi = (float4*)F(t * HC * 64 * 4); p.ps = (float4*)F(t * HC * 4); p.rs = F(t * HC); p.lo = F(t * (LR + HC)); p.inj = F(t * HC); p.gate = F(t * HD + 9 * HD); p.mix = F(t * E); p.Y = F((t + 3) * RW); p.cv = p.gate; p.kq = F(t * SHK); p.o = F(t * ZD); p.ba = F(std::max<size_t>(t * 64, 4 * LR)); p.o2 = F(4 * 4 * 8192);
-    p.rp = dmalloc<int3>(t + KPOOL); CK(cudaMallocHost(&p.h_rp, (t + KPOOL) * sizeof(int3))); p.npart = 24u << 20; p.gpart = F(p.npart); { p.one = (int4*)F(4); const int4 o = make_int4(0, 0, 1, 0); CK(cudaMemcpy(p.one, &o, 16, cudaMemcpyHostToDevice)); }
+    p.rp = dmalloc<int3>(t + KPOOL); CK(cudaMallocHost(&p.h_rp, (t + KPOOL) * sizeof(int3))); p.npart = 24u << 20; if (g_kv.ram_max > 0) { p.gpart = g_kv.buffer(p.npart * 4); p.bytes += p.npart * 4; } else p.gpart = F(p.npart); { p.one = (int4*)F(4); const int4 o = make_int4(0, 0, 1, 0); CK(cudaMemcpy(p.one, &o, 16, cudaMemcpyHostToDevice)); }
     const size_t nsc = std::min<size_t>(SCF, (size_t)SCH * (n_ctx / KPOOL)); if (n_ctx / KPOOL > SCF / STKP) throw std::runtime_error("context too long for the selection buffer"); p.un = (int2*)F(t * 2 * (TOPK / KPOOL + 8)); p.nun = (int*)F(t); p.tm = F(nsc / SPB + 2 * SCH);
     p.qg = p.Y; p.kvi = p.gate; p.q = (uint8_t*)F(t * NH * HDIM / 2); p.qs = F(t * NH); p.iq = F(std::max<size_t>(t, 32) * IH * IDIM); p.sc = F(nsc); p.part = p.o; p.pm = F(t * NH * 2); p.rl = F(t * NEXP); p.wE = F(sl); p.yd = F(sl * E); p.yg = p.yd; p.ysg = p.gate; p.ysu = p.gate + t * FF; p.ysd = F(t * E); p.gsh = F(t);
     p.kv = p.yd; p.ph = p.gate; p.fw = F((size_t)E * (HD + E)); p.ids = (int*)F(sl); p.sel = (int*)F(t * (TOPK / KPOOL)); p.slot = (int*)F(sl); p.perm = (int*)F(sl); p.items = (int4*)F((sl / 16 + 3 * NEXP) * 4); p.aH = A(t * HD); p.aL = A(t * LR); p.aM = A(t * E); p.aO = A(t * ZD); p.aF = A(sl * FF); p.aS = A(t * FF);
@@ -435,6 +450,8 @@ static int make_items(int4* it, int n, int start, int cnt, int mat, int G) { for
 // tokens tk[p0 .. p0 + T) of slot sl. Leaves the residual streams of all T tokens in p.X (before the output norm)
 static void prefill(Model& m, Pre& p, Slot& sl, const std::vector<int>& tk, int p0, int T, cudaStream_t st) {
     if (T > p.Tmax || p0 + T > sl.cap) throw std::runtime_error("prefill: too many tokens"); const size_t RW = QKV + ZD; const int g1 = g_nsm * 16;
+    int na = 0; static const bool nostage = getenv("PE_KV_STAGE") && !atoi(getenv("PE_KV_STAGE")); bool stg = false;   // keys and values in RAM: read through the buffer (KvPool::view)
+    if (!nostage && !g_kv.bh.empty()) { std::vector<KvPool::Cp> c; for (auto& a : sl.kv) if (a.kind == 0) for (int x : a.ch) stg |= x >= RAMC; bool ch = false; for (size_t a = 2; stg && a + 1 < sl.kv.size(); a += 2) ch |= g_kv.view(sl.kv[a], sl.kv[a + 1], p0 + T, sl.n_ctx, c, true); if (ch) { CK(cudaStreamSynchronize(st)); for (size_t a = 2; a + 1 < sl.kv.size(); a += 2) g_kv.view(sl.kv[a], sl.kv[a + 1], p0 + T, sl.n_ctx, c, false); } }
     const auto h0 = std::chrono::steady_clock::now();
     if (g_cold) { const int nb = (T + 63) / 64; parfor(nb, [&](int b) { for (int c = b * 64; c < std::min(T, b * 64 + 64); c++) host_embed(m, tk, p0 + c, nullptr); }); }
     { const int nb = (T + 63) / 64; parfor(nb, [&](int b) { for (int c = b * 64; c < std::min(T, b * 64 + 64); c++) { host_embed(m, tk, p0 + c, p.h_emb + (size_t)c * 2 * E); if (p.img) memcpy(p.h_emb + (size_t)c * 2 * E, p.img + (size_t)c * E, E * 4); } }); }
@@ -468,9 +485,11 @@ static void prefill(Model& m, Pre& p, Slot& sl, const std::vector<int>& tk, int 
                     p_score<<<(n + 7) / 8 * nt, 128, 0, st>>>(p.iq + (size_t)c * IH * IDIM, ac, np, n, p.sc, np); CK(cudaStreamSynchronize(st)); for (int k = 0; k < 3; k++) { CK(cudaMemcpy(v2.data(), p.sc + (size_t)rows[k] * np, np * 4, cudaMemcpyDeviceToHost)); for (int x = 0; x < np; x++) sd = std::max(sd, (double)fabsf(v2[x] - old[k][x])); }
                     if (c + sch >= T) printf("  layer %d at %d: %ld of %ld selected entries differ from the sort, scores differ by at most %.1e\n", il, p0, bad, all, sd); } }
             if (getenv("QSTAT") && p0 + T > 4096) { const int Q = TOPK / KPOOL; std::vector<int> h((size_t)T * Q); CK(cudaMemcpyAsync(h.data(), p.sel, h.size() * 4, cudaMemcpyDeviceToHost, st)); CK(cudaStreamSynchronize(st)); printf("  layer %2d at %6d: union/512", il, p0); for (int g : {2, 4, 8, 16, 32}) { double u = 0; int k = 0; for (int c = 0; c + g <= T; c += g * 8, k++) { std::vector<int> z(h.begin() + (size_t)c * Q, h.begin() + (size_t)(c + g) * Q); std::sort(z.begin(), z.end()); u += std::unique(z.begin(), z.end()) - z.begin(); } printf("  %d: %.2f", g, u / k / Q); } printf("\n"); }
+            ARows av = ar; if (stg) { KvArr &ka = sl.kv[2 + 2 * na], &va = sl.kv[3 + 2 * na]; std::vector<KvPool::Cp> cpy; g_kv.view(ka, va, p0 + T, sl.n_ctx, cpy, true); if (!cpy.empty() && (T + AGR - 1) / AGR * 3 >= (int)cpy.size()) {   // few groups (the last layer reads for one token only, short follow-up messages): reading over the bus, 0.6 ms a group, is cheaper than copying, 0.2 ms a chunk
+                for (auto& c : cpy) CK(cudaMemcpyAsync((void*)g_kv.at(BUFC + c.buf), (void*)g_kv.at(c.x), g_kv.gran, cudaMemcpyDefault, st)); av.c[0].k = (int8_t*)ka.alt; av.c[0].v = (int8_t*)va.alt; P("keys, values from RAM", st); } } na++;
             static const int AG = getenv("AG") ? atoi(getenv("AG")) : 4;
-            if (AG == 1) p_attn<<<T * NKV, 256, 0, st>>>(p.q, p.qs, ar, p.sel, T, 1 << 20, 1, p.part, p.pm);
-            else { const int ng = (T + AGR - 1) / AGR, mx = AGR * (TOPK / KPOOL + 4); p_union<<<ng, 1024, 0, st>>>(ar, p.sel, T, p.un, p.nun, mx); P("attn union", st); p_attng<<<ng * NKV, 256, 0, st>>>(p.q, p.qs, s.c, p.un, p.nun, mx, T, p.part, p.pm);
+            if (AG == 1) p_attn<<<T * NKV, 256, 0, st>>>(p.q, p.qs, av, p.sel, T, 1 << 20, 1, p.part, p.pm);
+            else { const int ng = (T + AGR - 1) / AGR, mx = AGR * (TOPK / KPOOL + 4); p_union<<<ng, 1024, 0, st>>>(ar, p.sel, T, p.un, p.nun, mx); P("attn union", st); p_attng<<<ng * NKV, 256, 0, st>>>(p.q, p.qs, av.c[0], p.un, p.nun, mx, T, p.part, p.pm);
                 if (getenv("ACHK")) { const size_t n = (size_t)T * NH; auto get = [&](std::vector<float>& a, std::vector<float>& z) { a.resize(n * HDIM); z.resize(n * 2); CK(cudaMemcpyAsync(a.data(), p.part, a.size() * 4, cudaMemcpyDeviceToHost, st)); CK(cudaMemcpyAsync(z.data(), p.pm, z.size() * 4, cudaMemcpyDeviceToHost, st)); CK(cudaStreamSynchronize(st)); };   // against the one-token kernel
                     std::vector<float> a, z, b, y; get(b, y); p_attn<<<T * NKV, 256, 0, st>>>(p.q, p.qs, ar, p.sel, T, 1 << 20, 1, p.part, p.pm); get(a, z); double e = 0, r = 0, w = 0; for (size_t i = 0; i < n; i++) { double e1 = 0, r1 = 0; for (int k = 0; k < HDIM; k++) { const double u = a[i * HDIM + k] / z[2 * i + 1], v = b[i * HDIM + k] / y[2 * i + 1]; e1 += (u - v) * (u - v); r1 += u * u; } e += e1; r += r1; w = std::max(w, sqrt(e1 / (r1 + 1e-30))); } printf("  layer %d at %d: attention output vs one-token kernel: rel.err %.1e, worst head %.1e\n", il, p0, sqrt(e / r), w); } }
             P("attention", st); p_attn_fin<<<std::min(T * NH, g_nsm * 8), 256, 0, st>>>(p.part, p.pm, 1, p.qg, 1, T, p.aO.q, p.aO.s, p.a16); P("attn fin", st); }
@@ -491,16 +510,23 @@ static void prefill(Model& m, Pre& p, Slot& sl, const std::vector<int>& tk, int 
 // logits of batch row c -> w.logits, w.pv/w.pi
 static void head(Model& m, Pre& p, Work& w, int c, cudaStream_t st) { if (p.compact) c = 0; CK(cudaMemcpyAsync(w.X, p.X + (size_t)c * HD, HD * 4, cudaMemcpyDeviceToDevice, st)); tail(m, w, Upd{}, st); }
 // ---- one decode step for nc = 2 or 4 sequences (slots sl[c] at positions pos[c]). Row c of the batch buffers = sequence c; p.emb[c] = host_embed rows.
-template <int NC> static void gemvn(const Pre& p, const QM& m, const Act& a, float* y, cudaStream_t st, const Cols* direct = nullptr) { Cols o; const bool parts = m.ks > 1; for (int c = 0; c < 4; c++) o.p[c] = direct ? direct->p[c] : (parts ? p.o2 : y) + (size_t)std::min(c, NC - 1) * m.ks * m.N; if (direct && parts) throw std::runtime_error("gemvn parts");
+template <int NC> static void gemvn(const Pre& p, const QM& m, const Act& a, float* y, cudaStream_t st, const Cols* direct = nullptr, bool raw = false) { Cols o; const bool parts = m.ks > 1 && !raw;   // raw: y[row][part][N], not summed
+    for (int c = 0; c < 4; c++) o.p[c] = direct ? direct->p[c] : (parts ? p.o2 : y) + (size_t)std::min(c, NC - 1) * m.ks * m.N; if (direct && parts) throw std::runtime_error("gemvn parts");
     visit(m.type, [&](auto tr) { typedef decltype(tr) T; static int occ = 0; if (!occ) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, k_gemvn<T, NC>, 128, 0)); const int need = (m.N / (R * m.F) * m.ks + 3) / 4; k_gemvn<T, NC><<<std::min(need, occ * g_nsm), 128, 0, st>>>(m.w, a.q, a.s, g_tab[m.type], o, m.K, m.N, m.F, m.ks); });
     if (parts) k_parts<<<std::min(g_nsm * 4, (m.N * NC + 127) / 128), 128, 0, st>>>(p.o2, m.ks, m.N, NC, y); }
+// hc_mix for NC sequences: the same kernels, so the values are those of a step for one sequence
+template <int NC> static void hc_mix_n(Model& m, Pre& p, const HCW& h, const Upd& u, cudaStream_t st) {
+    auto go = [&](auto k) { k_update<decltype(k)::value><<<NC * (HD / 128), 128, 0, st>>>(p.X, u, h.gamma, p.aH.q, p.aH.s, p.ss); };
+    switch (u.o ? u.ko : 0) { case 0: go(std::integral_constant<int, 0>()); break; case 1: go(std::integral_constant<int, 1>()); break; case 8: go(std::integral_constant<int, 8>()); break; default: throw std::runtime_error("update parts"); }
+    P("update", st); if (h.down.ks != 8) throw std::runtime_error("hc_down split"); gemvn<NC>(p, h.down, p.aH, p.lo, st, nullptr, true); P("hc_down", st);
+    k_hcup<<<NC * (E / 32), 256, 0, st>>>(h.up, p.lo, p.ss, p.X, h.gamma, m.eps, p.inj, p.mix, p.aM.q, p.aM.s); P("hc_up+mix", st); }
+// the update alone, in the order of decode()
+template <int NC> static void update_n(Model& m, Pre& p, const Upd& u, cudaStream_t st) { if (u.o) for (int c = 0; c < NC; c++) k_update_norm<<<HC, 512, 0, st>>>(p.X + c * HD, Upd{u.o + (size_t)c * u.ko * E, u.ko, u.wo ? u.wo + c * u.ko : nullptr, u.o2 ? u.o2 + c * E : nullptr, u.g2 ? u.g2 + c : nullptr, u.inj + c * HC}, nullptr, m.eps, nullptr, nullptr, nullptr); }
 template <int NC> static void decode_n(Model& m, Pre& p, Work& w, Slot* const* sl, const int* pos, cudaStream_t st) {
-    const int gE = std::min(g_nsm * 16, NC * E / 128), gL = std::min(g_nsm * 16, NC * 2); PUpd u{}; int ko = 0; const size_t RW = QKV + ZD; P("start", st); p_embed<<<gE, 128, 0, st>>>(p.emb, 2 * E, NC, p.X); P("embed", st);
-    auto upd = [&](const float* gamma, const float4* wi) { if (ko == 0) p_update<0><<<gE, 128, 0, st>>>(p.X, u, gamma, NC, p.aH.q, p.aH.s, p.ss, wi, p.pi, 0); else if (ko == 1) p_update<1><<<gE, 128, 0, st>>>(p.X, u, gamma, NC, p.aH.q, p.aH.s, p.ss, wi, p.pi, 0); else p_update<8><<<gE, 128, 0, st>>>(p.X, u, gamma, NC, p.aH.q, p.aH.s, p.ss, wi, p.pi, 0); P("update", st); };
-    auto mix = [&](const HCW& h) { upd(h.gamma, h.wi); p_rs<<<NC, 128, 0, st>>>(p.ss, m.eps, NC, p.aH.s, p.rs, p.pi, p.ps); P("rs", st); gemvn<NC>(p, h.down, p.aH, p.lo, st); P("hc_down", st); p_lo<<<gL, 128, 0, st>>>(p.lo, p.ps, NC, p.aL.q, p.aL.s, p.inj, 0); P("lo", st);
-        QM up; up.type = 8; up.K = LR; up.N = HD; up.F = 4; up.w = h.up; gemvn<NC>(p, up, p.aL, p.gate, st); P("hc_up", st); p_mix<<<gE, 128, 0, st>>>(p.X, h.gamma, p.rs, p.gate, NC, p.mix, p.aM.q, p.aM.s, 0); P("mix", st); };
+    const int gE = std::min(g_nsm * 16, NC * E / 128); Upd u{}; const size_t RW = QKV + ZD; P("start", st); p_embed<<<gE, 128, 0, st>>>(p.emb, 2 * E, NC, p.X); P("embed", st);
+    auto mix = [&](const HCW& h) { hc_mix_n<NC>(m, p, h, u, st); };
     for (int il = 0; il < m.nl; il++) { Layer& l = m.L[il];
-        if (il == m.ple_il) { upd(nullptr, nullptr); ko = 0; fgemv(m.ple, p.emb + E, p.kv, st, NC, 2 * E); for (int c = 0; c < NC; c++) k_ple<<<HC, 512, 0, st>>>(p.X + c * HD, p.kv + c * (HD + E), m.pnk, m.pnq, m.pnc, m.pcw, sl[c]->phist, pos[c], m.eps); P("ple", st); }
+        if (il == m.ple_il) { update_n<NC>(m, p, u, st); u = Upd{}; fgemv(m.ple, p.emb + E, p.kv, st, NC, 2 * E); for (int c = 0; c < NC; c++) k_ple<<<HC, 512, 0, st>>>(p.X + c * HD, p.kv + c * (HD + E), m.pnk, m.pnq, m.pnc, m.pcw, sl[c]->phist, pos[c], m.eps); P("ple", st); }
         mix(l.ha);
         if (l.rec) { GSlots G{}; Cols y; for (int c = 0; c < NC; c++) { SLayer& s = sl[c]->L[il]; for (int i = 0; i < 4; i++) G.s[c].h[i] = s.hist + (size_t)((pos[c] - i) & 3) * RW; G.s[c].S = G.s[c].So = s.S; G.s[c].pend = G.s[c].pendo = s.pend; y.p[c] = s.hist + (size_t)(pos[c] & 3) * RW; }
             gemvn<NC>(p, l.qkvz, p.aM, nullptr, st, &y); P("qkvz", st); fgemv(l.ba, p.mix, p.ba, st, NC, E); P("beta_alpha", st); k_gdn<<<SHV * NC, 512, 0, st>>>(G, l.cw, p.ba, l.dtb, l.sa, l.nw, m.eps, p.aO.q, p.aO.s); P("gdn", st);
@@ -509,15 +535,15 @@ template <int NC> static void decode_n(Model& m, Pre& p, Work& w, Slot* const* s
             p_qk<<<(NH + NKV) * NC, 256, 0, st>>>(p.qg, 1, p.kvi, l.an, ar, NC, m.eps, m.base, p.q, p.qs); p_idx<<<(IH + 1) * NC, 128, 0, st>>>(p.kvi, l.an, ar, NC, m.eps, m.base, p.iq); p_ik<<<1, 128, 0, st>>>(p.kvi, ar, NC); P("qk+idx prep", st);
             if (np > TOPK / KPOOL) { const int nt = (np + SPB - 1) / SPB; p_score1<<<NC * nt, 256, 0, st>>>(p.iq, ar, np, p.sc, np, p.tm); P("qsa score", st); p_select2<<<NC, 1024, 0, st>>>(p.sc, np, p.tm, nt, ar, TOPK / KPOOL, p.sel, TOPK / KPOOL); P("qsa select", st); }
             p_attn<<<NC * nch * NKV, 256, 0, st>>>(p.q, p.qs, ar, p.sel, NC, 16, nch, w.part, w.pm); p_attn_fin<<<NC * NH, 256, 0, st>>>(w.part, w.pm, nch, p.qg, 1, NC, p.aO.q, p.aO.s, 0); P("attention", st); }
-        gemvn<NC>(p, l.out, p.aO, p.ysd, st); P("attn/ssm out", st); u = PUpd{p.ysd, nullptr, nullptr, nullptr, nullptr, p.inj}; ko = 1; mix(l.hf);
+        gemvn<NC>(p, l.out, p.aO, p.ysd, st); P("attn/ssm out", st); u = Upd{p.ysd, 1, nullptr, nullptr, nullptr, p.inj}; mix(l.hf);
         fgemv(l.router, p.mix, p.rl, st, NC, E); p_route<<<1, 32 * NC, 0, st>>>(p.rl, NC, p.ids, p.wE); P("router", st); const int nm = NC * NUSE;
         // the GEMV needs a power of two: 3 sequences (24 experts) run as 16 + 8 (rows 16.. of activations / ids / output), not as 32 with 8 unused
         auto egemv = [&](const QM& m, const Act& a, float* y, int pm) { if (NC != 3) { gemv(m, a, y, st, p.ids, nm, pm); return; } const size_t r = 16 >> (pm - 1), nsb = m.K / 32;
             gemv(m, a, y, st, p.ids, 16, pm); gemv(m, Act{a.q + r * nsb * 4, a.s + r * nsb}, y + (size_t)16 * m.ks * m.N, st, p.ids + 16, 8, pm); };
         egemv(l.gu, p.aM, p.yg, 4); P("experts gate+up", st); p_ffact<<<nm * 4, 128, 0, st>>>(p.yg, nm, p.aF.q, p.aF.s, 0); P("ffn act", st); egemv(l.dn, p.aF, p.yd, 1); P("experts down", st);
-        gemvn<NC>(p, l.sg, p.aM, p.ysg, st); if (l.smerge) p_ffact<<<NC * 4, 128, 0, st>>>(p.ysg, NC, p.aS.q, p.aS.s, 0); else { gemvn<NC>(p, l.su, p.aM, p.ysu, st); p_ffact2<<<NC * 4, 128, 0, st>>>(p.ysg, p.ysu, NC, p.aS.q, p.aS.s, 0); } gemvn<NC>(p, l.sd, p.aS, p.ysd, st); p_dot<<<1, 128, 0, st>>>(p.mix, l.gsh, NC, p.gsh); P("shared expert", st);
-        u = PUpd{p.yd, w.ident, p.wE, p.ysd, p.gsh, p.inj}; ko = 8; }
-    upd(nullptr, nullptr); for (int c = 0; c < NC; c++) k_update_norm<<<HC, 512, 0, st>>>(p.X + c * HD, Upd{}, m.hgamma, m.eps, p.X + c * HD, nullptr, nullptr);
+        gemvn<NC>(p, l.sg, p.aM, p.ysg, st); if (l.smerge) p_ffact<<<NC * 4, 128, 0, st>>>(p.ysg, NC, p.aS.q, p.aS.s, 0); else { gemvn<NC>(p, l.su, p.aM, p.ysu, st); p_ffact2<<<NC * 4, 128, 0, st>>>(p.ysg, p.ysu, NC, p.aS.q, p.aS.s, 0); } gemvn<NC>(p, l.sd, p.aS, p.ysd, st); k_dot<<<NC, FF, 0, st>>>(p.mix, l.gsh, p.gsh); P("shared expert", st);
+        u = Upd{p.yd, NUSE, p.wE, p.ysd, p.gsh, p.inj}; }
+    update_n<NC>(m, p, u, st); for (int c = 0; c < NC; c++) k_update_norm<<<HC, 512, 0, st>>>(p.X + c * HD, Upd{}, m.hgamma, m.eps, p.X + c * HD, nullptr, nullptr);
     fgemv(m.hdown, p.X, p.lo, st, NC, HD); for (int c = 0; c < NC; c++) k_lo<<<1, LR, 0, st>>>(p.lo + c * LR, 1, LR, p.ba + c * LR, nullptr, nullptr); fgemv(m.hup, p.ba, p.gate, st, NC, LR); for (int c = 0; c < NC; c++) k_mix<<<8, 256, 0, st>>>(p.X + c * HD, p.gate + c * HD, p.mix + c * E, p.aM.q + c * (E / 32) * 4, p.aM.s + c * (E / 32)); P("head mix", st);
     gemvn<NC>(p, m.out, p.aM, w.logits, st); P("lm_head", st); for (int c = 0; c < NC; c++) k_argmax<<<256, 256, 0, st>>>(w.logits + (size_t)c * m.nvocab, m.nvocab, w.pv + c * 256, w.pi + c * 256); P("argmax", st); CK(cudaGetLastError()); }
 // State of up to 3 drafts. A draft follows a parent (depth 1) or the draft before it in a chain (depth 2, 3); drafts are sorted by depth. S, pend: state after draft k; X: output streams before the last norm; old: history rows displaced by drafts of depth 1.
@@ -526,12 +552,10 @@ struct Alt { std::vector<float*> S[3], pend[3], hist[3], ik[3]; float *old, *X; 
 static Alt new_alt(const Model& m, int nk) { Alt a; for (int k = 0; k < nk; k++) for (auto& l : m.L) { a.S[k].push_back(l.rec ? dmalloc<float>(SHV * SD * SD) : nullptr); a.pend[k].push_back(l.rec ? dmalloc<float>(SHV * 2 * SD) : nullptr); a.hist[k].push_back(l.rec && k ? dmalloc<float>(QKV + ZD) : nullptr); a.ik[k].push_back(!l.rec && k ? dmalloc<float>(KPOOL * IDIM) : nullptr); } a.old = dmalloc<float>(2 * (QKV + ZD)); a.X = dmalloc<float>(4 * HD); return a; }
 template <int NC> static void decode_d(Model& m, Pre& p, Work& w, Slot* const* sl, const int* pos, int nP, const int* par, Alt& A, cudaStream_t st) {   // par[c]: row before draft c (a parent or an earlier draft)
     int dep[4] = {}, root[4], lv[5] = {0, nP}, nl = 1; for (int c = 0; c < NC; c++) { root[c] = c < nP ? c : root[par[c]]; if (c >= nP) { dep[c] = dep[par[c]] + 1; if (dep[c] > nl || dep[c] < nl - 1) throw std::runtime_error("drafts out of order"); if (dep[c] == nl) nl++; lv[nl] = c + 1; A.depth[c - nP] = dep[c]; A.pos[c - nP] = pos[c]; A.side[c - nP] = dep[c] > 1 && pos[c] / KPOOL != pos[root[c]] / KPOOL; } }   // rows lv[d] .. lv[d + 1] - 1: depth d
-    const int gE = std::min(g_nsm * 16, NC * E / 128), gL = std::min(g_nsm * 16, NC * 2); PUpd u{}; int ko = 0; const size_t RW = QKV + ZD; P("start", st); p_embed<<<gE, 128, 0, st>>>(p.emb, 2 * E, NC, p.X); P("embed", st);
-    auto upd = [&](const float* gamma, const float4* wi) { if (ko == 0) p_update<0><<<gE, 128, 0, st>>>(p.X, u, gamma, NC, p.aH.q, p.aH.s, p.ss, wi, p.pi, 0); else if (ko == 1) p_update<1><<<gE, 128, 0, st>>>(p.X, u, gamma, NC, p.aH.q, p.aH.s, p.ss, wi, p.pi, 0); else p_update<8><<<gE, 128, 0, st>>>(p.X, u, gamma, NC, p.aH.q, p.aH.s, p.ss, wi, p.pi, 0); P("update", st); };
-    auto mix = [&](const HCW& h) { upd(h.gamma, h.wi); p_rs<<<NC, 128, 0, st>>>(p.ss, m.eps, NC, p.aH.s, p.rs, p.pi, p.ps); P("rs", st); gemvn<NC>(p, h.down, p.aH, p.lo, st); P("hc_down", st); p_lo<<<gL, 128, 0, st>>>(p.lo, p.ps, NC, p.aL.q, p.aL.s, p.inj, 0); P("lo", st);
-        QM up; up.type = 8; up.K = LR; up.N = HD; up.F = 4; up.w = h.up; gemvn<NC>(p, up, p.aL, p.gate, st); P("hc_up", st); p_mix<<<gE, 128, 0, st>>>(p.X, h.gamma, p.rs, p.gate, NC, p.mix, p.aM.q, p.aM.s, 0); P("mix", st); };
+    const int gE = std::min(g_nsm * 16, NC * E / 128); Upd u{}; const size_t RW = QKV + ZD; P("start", st); p_embed<<<gE, 128, 0, st>>>(p.emb, 2 * E, NC, p.X); P("embed", st);
+    auto mix = [&](const HCW& h) { hc_mix_n<NC>(m, p, h, u, st); };
     for (int il = 0; il < m.nl; il++) { Layer& l = m.L[il];
-        if (il == m.ple_il) { upd(nullptr, nullptr); ko = 0; fgemv(m.ple, p.emb + E, p.kv, st, NC, 2 * E); for (int c = 0; c < NC; c++) k_ple<<<HC, 512, 0, st>>>(p.X + c * HD, p.kv + c * (HD + E), m.pnk, m.pnq, m.pnc, m.pcw, sl[c]->phist, pos[c], m.eps); P("ple", st); }
+        if (il == m.ple_il) { update_n<NC>(m, p, u, st); u = Upd{}; fgemv(m.ple, p.emb + E, p.kv, st, NC, 2 * E); for (int c = 0; c < NC; c++) k_ple<<<HC, 512, 0, st>>>(p.X + c * HD, p.kv + c * (HD + E), m.pnk, m.pnq, m.pnc, m.pcw, sl[c]->phist, pos[c], m.eps); P("ple", st); }
         mix(l.ha);
         if (l.rec) { GSlot g[4]; Cols y; for (int c = 0; c < NC; c++) { SLayer& s = sl[c]->L[il]; y.p[c] = dep[c] > 1 ? A.hist[c - nP][il] : s.hist + (size_t)(pos[c] & 3) * RW;
                 if (c < nP) { for (int i = 0; i < 4; i++) g[c].h[i] = s.hist + (size_t)((pos[c] - i) & 3) * RW; g[c].S = g[c].So = s.S; g[c].pend = g[c].pendo = s.pend; }
@@ -545,15 +569,15 @@ template <int NC> static void decode_d(Model& m, Pre& p, Work& w, Slot* const* s
                 for (int c = 0; c < n; c++) if (a + c >= nP && A.side[a + c - nP]) ad.c[c].ik = A.ik[a + c - nP][il]; p_ik<<<1, 128, 0, st>>>(p.kvi + a * 1664, ad, n); }   // a pool never consists of drafts only, so the side rows are not read here P("qk+idx prep", st);
             if (np > TOPK / KPOOL) { const int nt = (np + SPB - 1) / SPB; p_score1<<<NC * nt, 256, 0, st>>>(p.iq, ar, np, p.sc, np, p.tm); P("qsa score", st); p_select2<<<NC, 1024, 0, st>>>(p.sc, np, p.tm, nt, ar, TOPK / KPOOL, p.sel, TOPK / KPOOL); P("qsa select", st); }
             p_attn<<<NC * nch * NKV, 256, 0, st>>>(p.q, p.qs, ar, p.sel, NC, 16, nch, w.part, w.pm); p_attn_fin<<<NC * NH, 256, 0, st>>>(w.part, w.pm, nch, p.qg, 1, NC, p.aO.q, p.aO.s, 0); P("attention", st); }
-        gemvn<NC>(p, l.out, p.aO, p.ysd, st); P("attn/ssm out", st); u = PUpd{p.ysd, nullptr, nullptr, nullptr, nullptr, p.inj}; ko = 1; mix(l.hf);
+        gemvn<NC>(p, l.out, p.aO, p.ysd, st); P("attn/ssm out", st); u = Upd{p.ysd, 1, nullptr, nullptr, nullptr, p.inj}; mix(l.hf);
         fgemv(l.router, p.mix, p.rl, st, NC, E); p_route<<<1, 32 * NC, 0, st>>>(p.rl, NC, p.ids, p.wE); P("router", st); const int nm = NC * NUSE;
         // the GEMV needs a power of two: 3 sequences (24 experts) run as 16 + 8 (rows 16.. of activations / ids / output), not as 32 with 8 unused
         auto egemv = [&](const QM& m, const Act& a, float* y, int pm) { if (NC != 3) { gemv(m, a, y, st, p.ids, nm, pm); return; } const size_t r = 16 >> (pm - 1), nsb = m.K / 32;
             gemv(m, a, y, st, p.ids, 16, pm); gemv(m, Act{a.q + r * nsb * 4, a.s + r * nsb}, y + (size_t)16 * m.ks * m.N, st, p.ids + 16, 8, pm); };
         egemv(l.gu, p.aM, p.yg, 4); P("experts gate+up", st); p_ffact<<<nm * 4, 128, 0, st>>>(p.yg, nm, p.aF.q, p.aF.s, 0); P("ffn act", st); egemv(l.dn, p.aF, p.yd, 1); P("experts down", st);
-        gemvn<NC>(p, l.sg, p.aM, p.ysg, st); if (l.smerge) p_ffact<<<NC * 4, 128, 0, st>>>(p.ysg, NC, p.aS.q, p.aS.s, 0); else { gemvn<NC>(p, l.su, p.aM, p.ysu, st); p_ffact2<<<NC * 4, 128, 0, st>>>(p.ysg, p.ysu, NC, p.aS.q, p.aS.s, 0); } gemvn<NC>(p, l.sd, p.aS, p.ysd, st); p_dot<<<1, 128, 0, st>>>(p.mix, l.gsh, NC, p.gsh); P("shared expert", st);
-        u = PUpd{p.yd, w.ident, p.wE, p.ysd, p.gsh, p.inj}; ko = 8; }
-    upd(nullptr, nullptr); CK(cudaMemcpyAsync(A.X, p.X, NC * HD * 4, cudaMemcpyDeviceToDevice, st)); for (int c = 0; c < NC; c++) k_update_norm<<<HC, 512, 0, st>>>(p.X + c * HD, Upd{}, m.hgamma, m.eps, p.X + c * HD, nullptr, nullptr);
+        gemvn<NC>(p, l.sg, p.aM, p.ysg, st); if (l.smerge) p_ffact<<<NC * 4, 128, 0, st>>>(p.ysg, NC, p.aS.q, p.aS.s, 0); else { gemvn<NC>(p, l.su, p.aM, p.ysu, st); p_ffact2<<<NC * 4, 128, 0, st>>>(p.ysg, p.ysu, NC, p.aS.q, p.aS.s, 0); } gemvn<NC>(p, l.sd, p.aS, p.ysd, st); k_dot<<<NC, FF, 0, st>>>(p.mix, l.gsh, p.gsh); P("shared expert", st);
+        u = Upd{p.yd, NUSE, p.wE, p.ysd, p.gsh, p.inj}; }
+    update_n<NC>(m, p, u, st); CK(cudaMemcpyAsync(A.X, p.X, NC * HD * 4, cudaMemcpyDeviceToDevice, st)); for (int c = 0; c < NC; c++) k_update_norm<<<HC, 512, 0, st>>>(p.X + c * HD, Upd{}, m.hgamma, m.eps, p.X + c * HD, nullptr, nullptr);
     fgemv(m.hdown, p.X, p.lo, st, NC, HD); for (int c = 0; c < NC; c++) k_lo<<<1, LR, 0, st>>>(p.lo + c * LR, 1, LR, p.ba + c * LR, nullptr, nullptr); fgemv(m.hup, p.ba, p.gate, st, NC, LR); for (int c = 0; c < NC; c++) k_mix<<<8, 256, 0, st>>>(p.X + c * HD, p.gate + c * HD, p.mix + c * E, p.aM.q + c * (E / 32) * 4, p.aM.s + c * (E / 32)); P("head mix", st);
     gemvn<NC>(p, m.out, p.aM, w.logits, st); P("lm_head", st); for (int c = 0; c < NC; c++) k_argmax<<<256, 256, 0, st>>>(w.logits + (size_t)c * m.nvocab, m.nvocab, w.pv + c * 256, w.pi + c * 256); P("argmax", st); CK(cudaGetLastError()); }
 static std::vector<float> readf(const std::string& fn) { FILE* f = fopen(fn.c_str(), "rb"); if (!f) return {}; fseek(f, 0, SEEK_END); const long n = ftell(f) / 4; rewind(f); std::vector<float> v(n); if (fread(v.data(), 4, n, f) != (size_t)n) v.clear(); fclose(f); return v; }
