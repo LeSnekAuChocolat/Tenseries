@@ -6,10 +6,10 @@ Tenseries is a standalone inference engine for Pascal GPUs, with its own CUDA ke
 
 Four models run with it:
 
-- **Qwen4 35B-A3B**: reads text, images and video. Needs a 24 GB card and plenty of RAM.
-- **Muse Glimmer 1.5 30B**: reads text, images and video. The only one that also runs on smaller cards, from about 10.5 GB.
-- **Nemotron Cascade 3 30B-A3B**: text only. Writes the fastest of the four. Needs a 24 GB card.
-- **NemoChonk Nano 95B-A7B** (new): reads text and images. By far the biggest one, with 95 billion parameters. Only a part of it fits on a 24 GB card; the rest stays in RAM and is computed by the processor, so it is slower than the others.
+- **Qwen4 35B-A3B**: reads text, images and video. The all-rounder for the Quadro P6000 and Tesla P40.
+- **Nemotron Cascade 3 30B-A3B**: text only, and the fastest writer of the four. Also for the P6000 and P40.
+- **NemoChonk Nano 95B-A7B**: reads text and images. By far the biggest one, with 95 billion parameters. The P6000 or P40 shares the work with your processor, so it is slower than the others.
+- **Muse Glimmer 1.5 30B**: reads text, images and video. Runs on every supported card and feels most at home on the Tesla P100 and Quadro GP100: one is enough, two read about twice as fast and write 50 to 70% faster. Also the model for the GTX 1080 Ti.
 
 You get:
 
@@ -25,7 +25,7 @@ It is an early version. Currently Linux only, but a Windows release is also plan
 
 | Cards | Models | State |
 | --- | --- | --- |
-| Quadro P6000 (24 GB) | Qwen4 35B-A3B, Muse Glimmer 1.5 30B, Nemotron Cascade 3 30B-A3B (text only), or NemoChonk Nano 95B-A7B (new) | tested |
+| Quadro P6000 (24 GB) | Qwen4 35B-A3B, Muse Glimmer 1.5 30B, Nemotron Cascade 3 30B-A3B (text only), or NemoChonk Nano 95B-A7B | tested |
 | Two 16 GB cards of the P100 kind: Tesla P100 16 GB, Quadro GP100 | Muse Glimmer 1.5 30B, split over both cards | tested with one GP100 and one P100 |
 | One Tesla P100 16 GB or Quadro GP100 | Muse Glimmer 1.5 30B | tested |
 | Tesla P100 12 GB | Muse Glimmer 1.5 30B | tested only on a 16 GB P100 limited to 12 GB |
@@ -134,7 +134,7 @@ My cards run with a lower power limit than they come with, so these numbers are 
 
 | Cards and model | Reading | Writing, 1 request | Writing, 3 requests together | Writing, 4 requests together |
 | --- | --- | --- | --- | --- |
-| P6000, Qwen4 35B-A3B | about 1600 (30,000-token prompt) | about 94 with a short prompt, about 86 after 30,000 tokens | about 152 | about 177 |
+| P6000, Qwen4 35B-A3B | about 1600 (30,000-token prompt) | 90 to 94 with a short prompt, about 86 after 30,000 tokens | about 152 | about 184 |
 | P6000, Cascade 3 30B-A3B | about 1760 (10,000-token prompt), about 1330 (32,000) | about 110 with a short prompt, about 92 after 32,000 tokens | about 216 | about 252 |
 | P6000, NemoChonk Nano 95B-A7B | about 690 (7,900-token prompt), about 650 (29,000) | about 40 with a short prompt, about 37 after 29,000 tokens | not measured | 64 to 74 |
 | GP100 + P100, Muse Glimmer 1.5 30B | about 445 (6,400-token prompt), about 425 (30,000) | about 46 | about 87 | about 97 |
@@ -194,7 +194,7 @@ The numbers above are with the exact settings, which are the default. If you can
 
 | Setting | Cards | What it brings |
 | --- | --- | --- |
-| 8-bit activations in prompt processing | P6000, P40, 1080 Ti | reads prompts faster: 2030 instead of 1630 tokens per second with Qwen4 (30,000-token prompt), 300 instead of 220 with Muse Glimmer (5,200 tokens). Writing speed stays the same |
+| 8-bit activations in prompt processing | P6000, P40, 1080 Ti | reads prompts faster: about 1960 instead of 1590 tokens per second with Qwen4 (30,000-token prompt), 300 instead of 220 with Muse Glimmer (5,200 tokens). Writing speed stays the same |
 | fp16 attention | P100, GP100 | only for very long contexts: with 100,000 tokens on two cards, writes about 5% faster (36 instead of 34.5 tokens per second), but reads about 5% slower. No gain with short ones |
 
 We have only checked the accuracy with short tests, so try them with your own work. Both can be switched off again at any time.
@@ -216,17 +216,37 @@ The differences are small enough to be chance, so this does not mean that Tenser
 
 Tokens per second, higher is better. Same cards, same model files, same prompts.
 
-| Cards and model | Test | llama.cpp | llama.cpp with Pascal patches | Tenseries |
+**Qwen4 on the P6000, both as they come, without tuning:**
+
+| Test | llama.cpp | Tenseries | Tenseries without guessing |
+| --- | --- | --- | --- |
+| reading 31,000 tokens | 660 | **1584** | 1591 |
+| writing text, 1 request | 51 | **102** | 94 |
+| writing text, 4 requests together | 109 | **196** | 197 |
+| agent work with code, 1 request | 49 | **115** | 89 |
+| agent work with code, 4 requests together | 85 | **197** | 188 |
+
+**Qwen4 on the P6000, llama.cpp with the fastest settings we found, Tenseries without guessing:**
+
+| Test | llama.cpp | Tenseries | Tenseries with 8-bit activations |
+| --- | --- | --- | --- |
+| reading 31,000 tokens | 773 | **1594** | **1961** |
+| writing after that prompt | 40 | **86** | **86** |
+| writing, 1 request | 51 | **90** | **90** |
+| writing, 4 requests together | 108 | **184** | **185** |
+
+llama.cpp rounds the activations to 8 bits when it reads a prompt; Tenseries uses the more exact 16 bits unless you change it. So the last column is the comparison at the same precision.
+
+**The other models, Tenseries without guessing:**
+
+| Cards and model | Test | llama.cpp | llama.cpp with P100 patches | Tenseries |
 | --- | --- | --- | --- | --- |
-| P6000, Qwen4 | reading 30,000 tokens | 783 | 561 | **1626** |
-| | writing after that prompt | 40 | 46 | **86** |
-| | writing, 1 request | 51 | 55 | **94** |
-| | writing, 4 requests together | 106 | 111 | **177** |
-| P6000, Cascade 3 | reading 8,192 tokens | 1594 | 1549 | **1838** |
-| | writing, 1 request | 83 | 80 | **110** |
-| P6000, Muse Glimmer | reading 5,200 tokens | **250** | 249 | 220 |
-| | writing, 1 request | 15.4 | 16.6 | **26** |
-| | writing, 4 requests together | 36 | 36 | **52** |
+| P6000, Cascade 3 | reading 8,192 tokens | 1594 | | **1838** |
+| | writing, 1 request | 83 | | **110** |
+| P6000, Muse Glimmer | reading 5,200 tokens, 16 bits (default) | **267** | | 220 |
+| | the same with 8-bit activations | 267 | | **300** |
+| | writing, 1 request | 15.4 | | **26** |
+| | writing, 4 requests together | 36 | | **52** |
 | GP100 + P100, Muse Glimmer | reading 5,200 tokens | 335 | 334 | **477** |
 | | writing, 1 request | 21 | 26 | **46** |
 | | writing, 4 requests together | 48 | 51 | **97** |
@@ -234,7 +254,7 @@ Tokens per second, higher is better. Same cards, same model files, same prompts.
 | | writing, 1 request | 12.7 | 17.7 | **31** |
 | | writing, 4 requests together | 29 | 32 | **57** |
 
-How it was measured (December 2026): unmodified llama.cpp b13604 with all layers on the card, flash attention, a context of 65,536 tokens and, on two cards, the tensor split. The patches are [llama-cpp-p100-patches](https://github.com/shinbunbun/llama-cpp-p100-patches) by shinbunbun: version 1.1.0 for Qwen4, and our own port to b13604 for Muse Glimmer and Cascade 3. No speculative decoding, no image encoder loaded. For Cascade 3, the llama.cpp numbers come from `llama-bench` (batches of 2,048 tokens), ours from the server. Our side was measured again with version 0.2.0. Reading, and writing after a long prompt, are the best of two runs; for Qwen4 with the patches we used the settings that did best out of three. For Qwen4, the n-gram table was completely in memory for every program, and the card was cooled to 60 °C before each run; our numbers for the other models started at 60 °C too. llama.cpp also runs on many other cards and with many other models; Tenseries does not.
+How it was measured (December 2026): Qwen4, and reading with Muse Glimmer on the P6000, with llama.cpp b13793 and Tenseries 0.5.0 on warm cards. "As they come" means: llama-server got only the model and its word table, Tenseries is a new installation. The fastest settings for llama.cpp with Qwen4 were all layers on the card, flash attention, batches of 8,192 and 4,096 tokens, 4 threads and a context of 65,536 tokens shared by 4 requests. The agent answers were short, so those numbers are rougher. The other numbers are older, from llama.cpp b13604 and Tenseries 0.2.0; for Cascade 3, the llama.cpp numbers come from `llama-bench`. With 4 requests, our settings may have slowed llama.cpp down a little for Muse Glimmer there; we will measure this again. The [patches](https://github.com/shinbunbun/llama-cpp-p100-patches) by shinbunbun are made for the P100, so we only show them there; the numbers come from our own port to b13604, not from the author's current version for llama.cpp v1.2.0. For Qwen4, the n-gram table was in memory for both programs, for llama.cpp about 90% or more of it at the end. llama.cpp also runs on many other cards and with many other models; Tenseries does not.
 
 ## More
 
