@@ -244,28 +244,30 @@ Tokens per second, higher is better. Same cards, same model files, same prompts.
 
 **About precision:** llama.cpp rounds the activations to 8 bits on sm61 cards. Tenseries works with 16 bits by default. That is more exact, but also more work for the card. You can set reading to llama.cpp's precision; both are shown below. When writing, Tenseries always uses the higher precision.
 
-**Qwen4 on sm61 (24 GB), llama.cpp with its default settings:**
+**About guessing:** guessing the next words is part of Tenseries and switched on in a new installation, so it is on in both Qwen4 tables. It needs only a very small helper (9 MB) and does not make the answers worse. llama.cpp has options for guessing too. They are off by default, and we have not tried them here yet.
+
+**Qwen4 on sm61 (24 GB), both with their default settings, Tenseries with guessing:**
 
 | Test | llama.cpp | Tenseries | How much faster |
 | --- | --- | --- | --- |
 | reading 31,000 tokens, Tenseries set to llama.cpp's default precision (8 bits) | 660 | **1961** | 3.0x |
 | reading 31,000 tokens, Tenseries at its own default: 16 bits, higher precision than llama.cpp | 660 | **1584** | 2.4x |
-| writing text, 1 request | 51 | **102** (94 without guessing) | 2.0x (1.9x) |
-| writing text, 4 requests together | 109 | **196** (197) | 1.8x (1.8x) |
-| agent work with code, 1 request | 49 | **115** (89) | 2.3x (1.8x) |
-| agent work with code, 4 requests together | 85 | **197** (188) | 2.3x (2.2x) |
+| writing text, 1 request | 51 | **102** | 2.0x |
+| writing text, 4 requests together | 109 | **196** | 1.8x |
+| agent work with code, 1 request | 49 | **115** | 2.3x |
+| agent work with code, 4 requests together | 85 | **197** | 2.3x |
 
-**Qwen4 on sm61 (24 GB), llama.cpp with the fastest settings we found, Tenseries without guessing:**
+**Qwen4 on sm61 (24 GB), llama.cpp with the fastest settings we found (without its guessing), Tenseries with guessing:**
 
 | Test | llama.cpp | Tenseries | How much faster |
 | --- | --- | --- | --- |
 | reading 31,000 tokens, Tenseries set to llama.cpp's default precision (8 bits) | 773 | **1961** | 2.5x |
-| reading 31,000 tokens, Tenseries at its own default: 16 bits, higher precision than llama.cpp | 773 | **1594** | 2.1x |
-| writing after that prompt | 40 | **86** | 2.1x |
-| writing, 1 request | 51 | **90** | 1.8x |
-| writing, 4 requests together | 108 | **184** | 1.7x |
+| reading 31,000 tokens, Tenseries at its own default: 16 bits, higher precision than llama.cpp | 773 | **1584** | 2.0x |
+| writing after that prompt (goes on with a list, easy to guess) | 40 | **126** | 3.1x |
+| writing text, 1 request | 51 | **102** | 2.0x |
+| writing text, 4 requests together | 108 | **196** | 1.8x |
 
-**The other models, Tenseries without guessing:**
+**The other models, Tenseries without guessing** (Cascade 3 has no guessing yet; Muse Glimmer has it, and we are measuring it again with it switched on)**:**
 
 | Group and model | Test | llama.cpp | llama.cpp with P100 patches | Tenseries |
 | --- | --- | --- | --- | --- |
