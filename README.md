@@ -199,6 +199,8 @@ Muse Glimmer has the same setting. Since version 0.5.0 it also has its own small
 
 These tasks suit guessing well; in real work the gain can be smaller.
 
+The numbers with guessing were measured at temperature 0, where a model always takes the most likely word. At temperature 1, the value the makers of both models recommend, it guesses right a little less often. On the P6000 we measured there, without and with guessing: Qwen4 87 → 107 for agent-style tasks and 90 → 98 for ordinary text with one request, 125 → 139 and 185 → 184 with 4 requests together; Muse Glimmer 24 → 35 and 25 → 30 with one request, 47 → 50 and 54 → 55 with 4.
+
 ### Even faster, slightly less exact
 
 The numbers above are with the exact settings, which are the default. If you can live with a very small loss in accuracy, you can switch on more speed in the settings on the monitor page:
