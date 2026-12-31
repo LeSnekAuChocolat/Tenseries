@@ -244,7 +244,7 @@ Tokens per second, higher is better. Same cards, same model files, same prompts.
 
 **About precision:** llama.cpp rounds the activations to 8 bits on sm61 cards. Tenseries works with 16 bits by default. That is more exact, but also more work for the card. You can set reading to llama.cpp's precision; both are shown below. When writing, Tenseries always uses the higher precision.
 
-**About guessing:** guessing the next words is part of Tenseries and switched on in a new installation, so it is on in both Qwen4 tables. It needs only a very small helper (9 MB) and does not make the answers worse. llama.cpp has options for guessing too. They are off by default, and we have not tried them here yet.
+**About guessing:** guessing the next words is part of Tenseries and switched on in a new installation, so it is on in all tables here except the last one. It needs only a very small helper (9 MB for Qwen4, 17 MB for Muse Glimmer) and does not make the answers worse. llama.cpp can guess too, but it is off by default, and we left it off: its draft models take a lot of card memory, which is already scarce on these cards (for Muse Glimmer, the files alone are 1.6 to 3 GB). Just to make one fit, you would often have to give up context or move parts of the model to the RAM, which costs a lot of speed. Its simpler guessing without an extra model was not tested.
 
 **Qwen4 on sm61 (24 GB), both with their default settings, Tenseries with guessing:**
 
@@ -267,24 +267,42 @@ Tokens per second, higher is better. Same cards, same model files, same prompts.
 | writing text, 1 request | 51 | **102** | 2.0x |
 | writing text, 4 requests together | 108 | **196** | 1.8x |
 
-**The other models, Tenseries without guessing** (Cascade 3 has no guessing yet; Muse Glimmer has it, and we are measuring it again with it switched on)**:**
+**Muse Glimmer on 2x sm60 (16 GB), Tenseries with guessing:**
 
-| Group and model | Test | llama.cpp | llama.cpp with P100 patches | Tenseries |
-| --- | --- | --- | --- | --- |
-| sm61 (24 GB), Cascade 3 | reading 8,192 tokens, Tenseries at its own default: 16 bits, higher precision than llama.cpp | 1594 | | **1838** |
-| | writing, 1 request | 83 | | **110** |
-| sm61 (24 GB), Muse Glimmer | reading 5,200 tokens, Tenseries set to llama.cpp's default precision (8 bits) | 267 | | **300** |
-| | reading 5,200 tokens, Tenseries at its own default: 16 bits, higher precision than llama.cpp | **267** | | 220 |
-| | writing, 1 request | 15.4 | | **26** |
-| | writing, 4 requests together | 36 | | **52** |
-| 2x sm60 (16 GB), Muse Glimmer | reading 5,200 tokens | 335 | 334 | **477** |
-| | writing, 1 request | 21 | 26 | **46** |
-| | writing, 4 requests together | 48 | 51 | **97** |
-| sm60 (16 GB), Muse Glimmer | reading 5,200 tokens | 184 | 184 | **242** |
-| | writing, 1 request | 12.7 | 17.7 | **31** |
-| | writing, 4 requests together | 29 | 32 | **57** |
+| Test | llama.cpp, default settings | llama.cpp, fastest settings we found | llama.cpp with P100 patches, fastest settings | Tenseries | How much faster |
+| --- | --- | --- | --- | --- | --- |
+| reading 5,200 tokens | 185 | 325 | 336 | **452** | 1.3x to 2.4x |
+| writing text, 1 request | 13 | 21 | 26 | **52** | 2.0x to 4.1x |
+| writing text, 4 requests together | 30 | 47 | 51 | **119** | 2.4x to 4.0x |
+| agent work with code, 1 request | 13 | 20 | 26 | **63** | 2.5x to 4.9x |
+| agent work with code, 4 requests together | 21 | 36 | 40 | **110** | 2.7x to 5.2x |
 
-How it was measured (December 2026): Qwen4, and reading with Muse Glimmer on sm61 (24 GB), with llama.cpp b13793 and Tenseries 0.5.0 on warm cards. "Default settings" means: llama-server got only the model and its word table, Tenseries is a new installation (for the 8-bit row with that one option switched on and guessing off). The fastest settings for llama.cpp with Qwen4 were all layers on the card, flash attention, batches of 8,192 and 4,096 tokens, 4 threads and a context of 65,536 tokens shared by 4 requests. The agent answers were short, so those numbers are rougher. The other numbers are older, from llama.cpp b13604 and Tenseries 0.2.0; for Cascade 3, the llama.cpp numbers come from `llama-bench`. With 4 requests, our settings may have slowed llama.cpp down a little for Muse Glimmer there; we will measure this again. The [patches](https://github.com/shinbunbun/llama-cpp-p100-patches) by shinbunbun are made for the P100, so we only show them there; the numbers come from our own port to b13604, not from the author's current version for llama.cpp v1.2.0. For Qwen4, the n-gram table was in memory for both programs, for llama.cpp about 90% or more of it at the end. llama.cpp also runs on many other cards and with many other models; Tenseries does not.
+**Muse Glimmer on sm60 (16 GB), Tenseries with guessing:**
+
+| Test | llama.cpp, default settings | llama.cpp, fastest settings we found | llama.cpp with P100 patches, fastest settings | Tenseries | How much faster |
+| --- | --- | --- | --- | --- | --- |
+| reading 5,200 tokens | 126 | 176 | 192 | **222** | 1.2x to 1.8x |
+| writing text, 1 request | 13 | 12 | 18 | **34** | 1.9x to 2.7x |
+| writing text, 4 requests together | 28 | 28 | 32 | **74** | 2.3x to 2.7x |
+| agent work with code, 1 request | 11 | 11 | 16 | **42** | 2.6x to 3.7x |
+| agent work with code, 4 requests together | 19 | 20 | 25 | **68** | 2.8x to 3.6x |
+
+**On sm61 (24 GB), Tenseries without guessing** (older measurements; Cascade 3 has no guessing yet):
+
+| Model | Test | llama.cpp | Tenseries |
+| --- | --- | --- | --- |
+| Cascade 3 | reading 8,192 tokens, Tenseries at its own default: 16 bits, higher precision than llama.cpp | 1594 | **1838** |
+| | writing, 1 request | 83 | **110** |
+| Muse Glimmer | reading 5,200 tokens, Tenseries set to llama.cpp's default precision (8 bits) | 267 | **300** |
+| | reading 5,200 tokens, Tenseries at its own default: 16 bits, higher precision than llama.cpp | **267** | 220 |
+| | writing, 1 request | 15.4 | **26** |
+| | writing, 4 requests together | 36 | **52** |
+
+How it was measured (December 2026): with llama.cpp b13793 and Tenseries 0.5.0 on warm cards, except for the last table. "Default settings" means: llama-server got only the model (and for Qwen4 its word table), Tenseries is a new installation (for the 8-bit row with that one option switched on and guessing off). The fastest settings for llama.cpp with Qwen4 were all layers on the card, flash attention, batches of 8,192 and 4,096 tokens, 4 threads and a context of 65,536 tokens shared by 4 requests. For Muse Glimmer, larger batches made the difference, and on two cards also sharing every layer between them (`--split-mode tensor`). With 4 requests, the number is the sum of their writing speeds. The agent answers were short, so those numbers are rougher.
+
+The [patches](https://github.com/shinbunbun/llama-cpp-p100-patches) by shinbunbun are made for the P100, so we only show them for sm60 cards. They are made for llama.cpp v1.2.0, not for the newest version, and we used them unchanged with that version.
+
+In the last table, reading with Muse Glimmer is also from b13793 and 0.5.0. The other numbers there are older, from llama.cpp b13604 and Tenseries 0.2.0; for Cascade 3, the llama.cpp numbers come from `llama-bench`. With 4 requests, our settings may have slowed llama.cpp down a little for Muse Glimmer there. For Qwen4, the n-gram table was in memory for both programs, for llama.cpp about 90% or more of it at the end. llama.cpp also runs on many other cards and with many other models; Tenseries does not.
 
 ## More
 
